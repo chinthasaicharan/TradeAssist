@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell } from 'recharts'
 import { getSectorsOverview } from '../api'
+import { fmtLargeNum } from '../utils'
 import type { SectorRow, DailyChange } from '../types'
 
 // ── formatting helpers ───────────────────────────────────────────────────────
@@ -44,6 +46,77 @@ function DailyBars({ changes }: { changes: DailyChange[] }) {
   )
 }
 
+// ── sector movement: horizontal bars sorted high → low ──────────────────────
+function MovementTip({ active, payload }: { active?: boolean; payload?: { payload: { name: string; value: number } }[] }) {
+  if (!active || !payload?.length) return null
+  const d = payload[0].payload
+  return (
+    <div className="rounded-lg bg-zinc-900 border border-white/[0.1] px-2.5 py-1.5 text-[11px] shadow-xl">
+      <p className="text-zinc-200 font-semibold">{d.name}</p>
+      <p className={`tabular-nums ${pctCls(d.value)}`}>{fmtPct(d.value)}</p>
+    </div>
+  )
+}
+
+function MovementChart({ sectors, metric }: { sectors: SectorRow[]; metric: '1d' | '5d' | '1m' }) {
+  const key = metric === '1d' ? 'change_1d' : metric === '5d' ? 'change_5d' : 'change_1m'
+  const rows = sectors
+    .map(s => ({ name: s.name, value: s[key] ?? 0 }))
+    .sort((a, b) => b.value - a.value)
+  return (
+    <ResponsiveContainer width="100%" height={Math.max(200, rows.length * 30)}>
+      <BarChart data={rows} layout="vertical" margin={{ left: 4, right: 28, top: 4, bottom: 4 }}>
+        <CartesianGrid horizontal={false} stroke="rgba(255,255,255,0.06)" />
+        <XAxis type="number" tickFormatter={(v: number) => `${v > 0 ? '+' : ''}${v.toFixed(1)}%`}
+               tick={{ fill: '#71717a', fontSize: 10 }} axisLine={false} tickLine={false} />
+        <YAxis type="category" dataKey="name" width={158}
+               tick={{ fill: '#a1a1aa', fontSize: 10 }} axisLine={false} tickLine={false} />
+        <Tooltip content={<MovementTip />} cursor={{ fill: 'rgba(255,255,255,0.04)' }} />
+        <Bar dataKey="value" barSize={13} radius={[0, 3, 3, 0]}>
+          {rows.map((r, i) => (
+            <Cell key={i} fill={r.value >= 0 ? '#10b981' : '#ef4444'} fillOpacity={0.75} />
+          ))}
+        </Bar>
+      </BarChart>
+    </ResponsiveContainer>
+  )
+}
+
+// ── sector activity: turnover bars, most active first ────────────────────────
+function ActivityTip({ active, payload }: { active?: boolean; payload?: { payload: { name: string; turnover: number; volume: number; ratio: number | null } }[] }) {
+  if (!active || !payload?.length) return null
+  const d = payload[0].payload
+  return (
+    <div className="rounded-lg bg-zinc-900 border border-white/[0.1] px-2.5 py-1.5 text-[11px] shadow-xl">
+      <p className="text-zinc-200 font-semibold">{d.name}</p>
+      <p className="text-zinc-400">Turnover <span className="text-zinc-200 tabular-nums">₹{d.turnover.toFixed(0)} Cr</span></p>
+      <p className="text-zinc-400">
+        Volume <span className="text-zinc-200 tabular-nums">{fmtLargeNum(d.volume)}</span>
+        {d.ratio != null && <> · <span className={d.ratio >= 1.2 ? 'text-amber-400' : 'text-zinc-400'}>×{d.ratio} 20d avg</span></>}
+      </p>
+    </div>
+  )
+}
+
+function ActivityChart({ sectors }: { sectors: SectorRow[] }) {
+  const rows = sectors
+    .map(s => ({ name: s.name, turnover: s.turnover_1d_cr ?? 0, volume: s.volume_1d ?? 0, ratio: s.volume_ratio ?? null }))
+    .sort((a, b) => b.turnover - a.turnover)
+  return (
+    <ResponsiveContainer width="100%" height={Math.max(200, rows.length * 30)}>
+      <BarChart data={rows} layout="vertical" margin={{ left: 4, right: 28, top: 4, bottom: 4 }}>
+        <CartesianGrid horizontal={false} stroke="rgba(255,255,255,0.06)" />
+        <XAxis type="number" tickFormatter={(v: number) => `₹${v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v.toFixed(0)}`}
+               tick={{ fill: '#71717a', fontSize: 10 }} axisLine={false} tickLine={false} />
+        <YAxis type="category" dataKey="name" width={158}
+               tick={{ fill: '#a1a1aa', fontSize: 10 }} axisLine={false} tickLine={false} />
+        <Tooltip content={<ActivityTip />} cursor={{ fill: 'rgba(255,255,255,0.04)' }} />
+        <Bar dataKey="turnover" barSize={13} radius={[0, 3, 3, 0]} fill="#0ea5e9" fillOpacity={0.7} />
+      </BarChart>
+    </ResponsiveContainer>
+  )
+}
+
 // ── sector card ──────────────────────────────────────────────────────────────
 function SectorCard({ s, onSelect }: { s: SectorRow; onSelect: (t: string) => void }) {
   const [open, setOpen] = useState(false)
@@ -80,6 +153,10 @@ function SectorCard({ s, onSelect }: { s: SectorRow; onSelect: (t: string) => vo
           <span className="text-zinc-500">
             Flow 1D <span className={`font-semibold tabular-nums ${pctCls(s.flow_1d_cr)}`}>₹{fmtFlow(s.flow_1d_cr)} Cr</span>
             {'  '}· 5D <span className={`font-semibold tabular-nums ${pctCls(s.flow_5d_cr)}`}>₹{fmtFlow(s.flow_5d_cr)} Cr</span>
+            {s.turnover_1d_cr != null && <>{'  '}· Turn <span className="font-semibold text-zinc-300 tabular-nums">₹{s.turnover_1d_cr.toFixed(0)} Cr</span></>}
+            {s.volume_ratio != null && (
+              <span className={`ml-1 tabular-nums ${s.volume_ratio >= 1.2 ? 'text-amber-400' : 'text-zinc-600'}`}>· ×{s.volume_ratio} vol</span>
+            )}
           </span>
           <span className="text-zinc-600">
             {s.top_gainer && <>▲ <span className="text-emerald-400/90 font-mono">{shortTicker(s.top_gainer.ticker)}</span> {fmtPct(s.top_gainer.pct_1d)}{'  '}</>}
@@ -108,11 +185,12 @@ function SectorCard({ s, onSelect }: { s: SectorRow; onSelect: (t: string) => vo
                 <span className={`tabular-nums text-right hidden sm:block ${pctCls(m.pct_5d)}`}>{fmtPct(m.pct_5d)}</span>
                 <span className={`tabular-nums text-right ${pctCls(m.flow_1d_cr)}`}>
                   {m.flow_1d_cr != null ? `₹${fmtFlow(m.flow_1d_cr)} Cr` : '—'}
+                  {m.volume_ratio != null && <span className={m.volume_ratio >= 1.5 ? 'text-amber-400' : 'text-zinc-600'}> ×{m.volume_ratio}</span>}
                 </span>
               </button>
             ))}
             <p className="px-2 pt-1 text-[10px] text-zinc-700">
-              columns: price · 1D % · 5D % · net flow 1D (Δ price × volume proxy)
+              columns: price · 1D % · 5D % · net flow 1D (Δ price × volume proxy) · ×N = volume vs 20-day avg
             </p>
           </div>
         </div>
@@ -123,13 +201,14 @@ function SectorCard({ s, onSelect }: { s: SectorRow; onSelect: (t: string) => vo
 
 // ── page ─────────────────────────────────────────────────────────────────────
 export function SectorsPage({ onSelect }: { onSelect: (t: string) => void }) {
-  const [sortBy, setSortBy] = useState<'1d' | '5d' | '1m' | 'flow'>('1d')
+  const [sortBy, setSortBy] = useState<'1d' | '5d' | '1m' | 'flow' | 'activity'>('1d')
+  const [mvMetric, setMvMetric] = useState<'1d' | '5d' | '1m'>('1d')
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ['sectors-overview'],
     queryFn: getSectorsOverview,
-    staleTime: 60_000,
-    refetchInterval: 5 * 60_000,
+    staleTime: 10 * 60_000,      // backend caches the scan for 10 min — stay inside it
+    refetchInterval: 10 * 60_000,
   })
 
   const sectors = useMemo(() => {
@@ -137,6 +216,7 @@ export function SectorsPage({ onSelect }: { onSelect: (t: string) => void }) {
     const rows = [...data.sectors]
     rows.sort((a, b) => {
       if (sortBy === 'flow') return b.flow_1d_cr - a.flow_1d_cr
+      if (sortBy === 'activity') return (b.turnover_1d_cr ?? 0) - (a.turnover_1d_cr ?? 0)
       const key = sortBy === '1d' ? 'change_1d' : sortBy === '5d' ? 'change_5d' : 'change_1m'
       return ((b[key] ?? -999) as number) - ((a[key] ?? -999) as number)
     })
@@ -163,6 +243,7 @@ export function SectorsPage({ onSelect }: { onSelect: (t: string) => void }) {
           <option value="5d">Sort: 5D %</option>
           <option value="1m">Sort: 1M %</option>
           <option value="flow">Sort: Net flow</option>
+          <option value="activity">Sort: Activity (turnover)</option>
         </select>
       </div>
 
@@ -202,6 +283,38 @@ export function SectorsPage({ onSelect }: { onSelect: (t: string) => void }) {
           <p className="text-xs text-zinc-600">cumulative, last 5 sessions</p>
         </div>
       </div>
+
+      {/* movement + activity charts */}
+      {data && (
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.03] p-4">
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <p className="text-[10px] font-semibold text-zinc-600 uppercase tracking-wider">Sector movement — sorted high → low</p>
+              <div className="flex gap-1">
+                {(['1d', '5d', '1m'] as const).map(m => (
+                  <button
+                    key={m}
+                    onClick={() => setMvMetric(m)}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase transition-colors ${
+                      mvMetric === m ? 'bg-white/[0.1] text-zinc-100' : 'text-zinc-600 hover:text-zinc-400'
+                    }`}
+                  >{m}</button>
+                ))}
+              </div>
+            </div>
+            <MovementChart sectors={data.sectors} metric={mvMetric} />
+          </div>
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.03] p-4">
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <p className="text-[10px] font-semibold text-zinc-600 uppercase tracking-wider">Sector activity — turnover, high → low</p>
+              {data.total_turnover_1d_cr != null && (
+                <span className="text-[10px] text-zinc-600 tabular-nums">Σ ₹{data.total_turnover_1d_cr.toFixed(0)} Cr</span>
+              )}
+            </div>
+            <ActivityChart sectors={data.sectors} />
+          </div>
+        </div>
+      )}
 
       {/* body */}
       {isLoading && (

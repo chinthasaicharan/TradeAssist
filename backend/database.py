@@ -97,4 +97,16 @@ def init_db() -> None:
         except Exception:
             pass  # column already exists
 
+        # ── Per-user account settings (broker API keys etc.) ─────────────────
+        # user_id comes from Postgres auth; 'anon' rows are never created —
+        # saving settings requires login.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id            TEXT PRIMARY KEY,
+                kotak_consumer_key TEXT NOT NULL DEFAULT '',
+                kotak_environment  TEXT NOT NULL DEFAULT 'prod',
+                updated_at         TEXT NOT NULL
+            )
+        """)
+
         conn.commit()

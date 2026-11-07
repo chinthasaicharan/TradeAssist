@@ -2,15 +2,16 @@
 /api/fno — FnO desk: Kotak Neo option chains, positioning analytics and
 GenAI trade suggestions (suggestions only — no order placement).
 
-Data comes exclusively from Kotak Neo:
-  • consumer key only (KOTAK_CONSUMER_KEY) serves expiries + option chain
-  • a full session (mobile/UCC/TOTP/MPIN via /connect) is optional but
-    future-proofs quotes and other session endpoints
+Each user's Kotak consumer key is configured from the FnO page and stored
+per-account in the SQLite `user_settings` table (login required to save —
+the 'anon' bucket must never hold a secret). The key is returned only in
+masked form; saving replaces it; deleting clears it.
 
 NOTE: no `from __future__ import annotations` here — string annotations
 break under slowapi's limiter wrapper (same gotcha as routers/auth.py).
 """
 import asyncio
+from datetime import datetime, timezone
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -20,10 +21,13 @@ import cache
 import fno_ai
 import fno_analysis
 import kotak_client
+from database import get_conn
 from ratelimit import limiter
 from routers.auth import get_optional_user
 
 router = APIRouter()
+
+ANON_USER = "anon"
 
 
 class ConnectIn(BaseModel):
@@ -33,10 +37,55 @@ class ConnectIn(BaseModel):
     mpin: str = Field(min_length=4, max_length=8)
 
 
+class ConfigIn(BaseModel):
+    consumer_key: str = Field(min_length=8, max_length=200)
+    environment: str = "prod"
+
+
 class SuggestIn(BaseModel):
     underlying: str
     expiry: str | None = None
     risk_profile: str = "balanced"   # conservative | balanced | aggressive
+
+
+def _uid(user: Optional[dict]) -> str:
+    return user["id"] if user else ANON_USER
+
+
+def _mask(key: str) -> str:
+    return f"••••{key[-4:]}" if len(key) >= 4 else "••••"
+
+
+def _load_cfg(uid: str) -> dict:
+    """user_settings row → {consumer_key, environment} (empty key when unset)."""
+    if uid == ANON_USER:
+        return {"consumer_key": "", "environment": "prod"}
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT kotak_consumer_key, kotak_environment FROM user_settings WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+    return {
+        "consumer_key": (row["kotak_consumer_key"] if row else "") or "",
+        "environment": (row["kotak_environment"] if row else "prod") or "prod",
+    }
+
+
+def _save_cfg(uid: str, consumer_key: str, environment: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO user_settings (user_id, kotak_consumer_key, kotak_environment, updated_at)
+            VALUES (?,?,?,?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                kotak_consumer_key=excluded.kotak_consumer_key,
+                kotak_environment=excluded.kotak_environment,
+                updated_at=excluded.updated_at
+            """,
+            (uid, consumer_key, environment, now),
+        )
+        conn.commit()
 
 
 def _underlying(value: str) -> str:
@@ -46,14 +95,31 @@ def _underlying(value: str) -> str:
     return u
 
 
-async def _chain_and_analysis(underlying: str, expiry: str | None) -> tuple[dict, dict]:
-    key = f"fno-chain:{underlying}:{expiry or 'nearest'}"
+def _require_key(user: Optional[dict]) -> tuple[str, dict]:
+    """(uid, cfg) for a user with a saved key; raises a clean 503 otherwise."""
+    uid = _uid(user)
+    cfg = _load_cfg(uid)
+    if not cfg["consumer_key"]:
+        raise HTTPException(
+            503,
+            "No Kotak consumer key saved for your account — add it under FnO → Kotak API settings"
+            + ("" if user else " (login required)"),
+        )
+    return uid, cfg
+
+
+async def _chain_and_analysis(uid: str, cfg: dict, underlying: str,
+                              expiry: str | None) -> tuple[dict, dict]:
+    key = f"fno-chain:{uid}:{underlying}:{expiry or 'nearest'}"
     cached = cache.get(key)
     if cached is not None:
         return cached["chain"], cached["analysis"]
 
     try:
-        raw = await asyncio.to_thread(kotak_client.option_chain, underlying, expiry, 40)
+        raw = await asyncio.to_thread(
+            kotak_client.option_chain, uid, cfg["consumer_key"], cfg["environment"],
+            underlying, expiry, 40,
+        )
     except kotak_client.KotakError as e:
         raise HTTPException(503, str(e))
     chain = fno_analysis.normalise_chain(raw, underlying, expiry)
@@ -66,25 +132,82 @@ async def _chain_and_analysis(underlying: str, expiry: str | None) -> tuple[dict
     return chain, analysis
 
 
-# ── Status / session ─────────────────────────────────────────────────────────
+# ── Config (per-account) ─────────────────────────────────────────────────────
 
 @router.get("/api/fno/status")
 async def fno_status(user: Annotated[Optional[dict], Depends(get_optional_user)]):
+    uid, cfg = _uid(user), _load_cfg(_uid(user))
     return {
-        "configured": kotak_client.is_configured(),
-        "connected": kotak_client.is_connected(),
+        "logged_in": user is not None,
+        "has_key": bool(cfg["consumer_key"]),
+        "masked_key": _mask(cfg["consumer_key"]) if cfg["consumer_key"] else None,
+        "environment": cfg["environment"],
+        "connected": kotak_client.is_connected(uid),
         "package_installed": kotak_client.package_installed(),
         "index_underlyings": fno_analysis.INDEX_UNDERLYINGS,
         "stock_underlyings": fno_analysis.STOCK_UNDERLYINGS,
     }
 
 
+@router.get("/api/fno/config")
+async def fno_get_config(user: Annotated[Optional[dict], Depends(get_optional_user)]):
+    if not user:
+        return {"logged_in": False, "has_key": False, "masked_key": None,
+                "environment": "prod", "updated_at": None}
+    cfg = _load_cfg(_uid(user))
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT updated_at FROM user_settings WHERE user_id=?", (_uid(user),)
+        ).fetchone()
+    return {
+        "logged_in": True,
+        "has_key": bool(cfg["consumer_key"]),
+        "masked_key": _mask(cfg["consumer_key"]) if cfg["consumer_key"] else None,
+        "environment": cfg["environment"],
+        "updated_at": row["updated_at"] if row else None,
+    }
+
+
+@router.put("/api/fno/config")
+@limiter.limit("10/minute")
+async def fno_save_config(body: ConfigIn, request: Request,
+                          user: Annotated[Optional[dict], Depends(get_optional_user)]):
+    if not user:
+        raise HTTPException(401, "Login required — your Kotak key is stored per account")
+    env = body.environment if body.environment in ("prod", "uat") else "prod"
+    uid = _uid(user)
+    _save_cfg(uid, body.consumer_key.strip(), env)
+    kotak_client.drop_cached_client(uid)
+    cache.clear()   # chain/suggest caches may hold data fetched with an old key
+    return {"saved": True, "masked_key": _mask(body.consumer_key.strip()), "environment": env}
+
+
+@router.delete("/api/fno/config")
+async def fno_delete_config(user: Annotated[Optional[dict], Depends(get_optional_user)]):
+    if not user:
+        raise HTTPException(401, "Login required")
+    uid = _uid(user)
+    kotak_client.disconnect(uid)
+    kotak_client.drop_cached_client(uid)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM user_settings WHERE user_id=?", (uid,))
+        conn.commit()
+    cache.clear()
+    return {"saved": False}
+
+
+# ── Session (full login) ─────────────────────────────────────────────────────
+
 @router.post("/api/fno/connect")
 @limiter.limit("5/minute")
-async def fno_connect(body: ConnectIn, request: Request):
+async def fno_connect(body: ConnectIn, request: Request,
+                      user: Annotated[Optional[dict], Depends(get_optional_user)]):
+    if not user:
+        raise HTTPException(401, "Login required to open a Kotak session")
+    uid, cfg = _require_key(user)
     try:
         return await asyncio.to_thread(
-            kotak_client.connect,
+            kotak_client.connect, uid, cfg["consumer_key"], cfg["environment"],
             body.mobile_number.strip(), body.ucc.strip().upper(),
             body.totp.strip(), body.mpin.strip(),
         )
@@ -93,21 +216,24 @@ async def fno_connect(body: ConnectIn, request: Request):
 
 
 @router.post("/api/fno/disconnect")
-async def fno_disconnect():
-    await asyncio.to_thread(kotak_client.disconnect)
+async def fno_disconnect(user: Annotated[Optional[dict], Depends(get_optional_user)]):
+    await asyncio.to_thread(kotak_client.disconnect, _uid(user))
     return {"connected": False}
 
 
 # ── Market data ──────────────────────────────────────────────────────────────
 
 @router.get("/api/fno/expiries")
-async def fno_expiries(underlying: str):
+async def fno_expiries(underlying: str,
+                       user: Annotated[Optional[dict], Depends(get_optional_user)]):
     u = _underlying(underlying)
-    key = f"fno-expiries:{u}"
+    uid, cfg = _require_key(user)
+    key = f"fno-expiries:{uid}:{u}"
     if (cached := cache.get(key)) is not None:
         return cached
     try:
-        exps = await asyncio.to_thread(kotak_client.expiries, u)
+        exps = await asyncio.to_thread(
+            kotak_client.expiries, uid, cfg["consumer_key"], cfg["environment"], u)
     except kotak_client.KotakError as e:
         raise HTTPException(503, str(e))
     out = {"underlying": u, "expiries": exps}
@@ -116,16 +242,20 @@ async def fno_expiries(underlying: str):
 
 
 @router.get("/api/fno/chain")
-async def fno_chain(underlying: str, expiry: str | None = None):
+async def fno_chain(user: Annotated[Optional[dict], Depends(get_optional_user)],
+                    underlying: str, expiry: str | None = None):
     u = _underlying(underlying)
-    chain, _ = await _chain_and_analysis(u, expiry)
+    uid, cfg = _require_key(user)
+    chain, _ = await _chain_and_analysis(uid, cfg, u, expiry)
     return chain
 
 
 @router.get("/api/fno/analysis")
-async def fno_analysis_ep(underlying: str, expiry: str | None = None):
+async def fno_analysis_ep(user: Annotated[Optional[dict], Depends(get_optional_user)],
+                          underlying: str, expiry: str | None = None):
     u = _underlying(underlying)
-    chain, analysis = await _chain_and_analysis(u, expiry)
+    uid, cfg = _require_key(user)
+    chain, analysis = await _chain_and_analysis(uid, cfg, u, expiry)
     return {
         "underlying": u,
         "expiry": chain["expiry"],
@@ -143,13 +273,14 @@ async def fno_analysis_ep(underlying: str, expiry: str | None = None):
 async def fno_suggest(body: SuggestIn, request: Request,
                       user: Annotated[Optional[dict], Depends(get_optional_user)]):
     u = _underlying(body.underlying)
+    uid, cfg = _require_key(user)
     risk = body.risk_profile if body.risk_profile in ("conservative", "balanced", "aggressive") else "balanced"
 
-    key = f"fno-suggest:{u}:{body.expiry or 'nearest'}:{risk}"
+    key = f"fno-suggest:{uid}:{u}:{body.expiry or 'nearest'}:{risk}"
     if (cached := cache.get(key)) is not None:
         return cached
 
-    chain, analysis = await _chain_and_analysis(u, body.expiry)
+    chain, analysis = await _chain_and_analysis(uid, cfg, u, body.expiry)
     try:
         suggestion = await fno_ai.suggest(u, chain["expiry"] or "", analysis, chain, risk)
     except Exception as e:

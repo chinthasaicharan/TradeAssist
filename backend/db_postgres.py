@@ -1,15 +1,17 @@
 """
-Postgres (Neon) layer for the users table — auth data lives in hosted
-Postgres; user content (pinned trades, strategies) stays in SQLite on disk
-(see database.py).
+Postgres (Neon) layer — ALL app data lives here: users (auth), pinned trades
+and Pine strategies. Previously user content lived in SQLite (database.py);
+a one-time guarded import copies any existing SQLite rows into Postgres on
+first boot after this change.
 
-Enabled only when DATABASE_URL is set. Auth endpoints degrade to 503 without
+Enabled only when DATABASE_URL is set. Endpoints degrade to 503 without
 it, so the app still runs locally with zero setup.
 """
 from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime, timezone
 
 import psycopg
 from psycopg.rows import dict_row
@@ -27,7 +29,7 @@ def postgres_enabled() -> bool:
 
 def get_pg() -> psycopg.Connection:
     """
-    Fresh connection per call — auth traffic is tiny, and Neon's pooler
+    Fresh connection per call — traffic is tiny, and Neon's pooler
     (PgBouncer in transaction mode) rejects named prepared statements, so
     psycopg's auto-prepare is disabled.
     """
@@ -43,7 +45,7 @@ _ensured = False
 
 
 def init_postgres() -> bool:
-    """Create the users table. Idempotent; returns True once ready."""
+    """Create all tables + run the one-time SQLite import. Idempotent."""
     global _ensured
     if _ensured or not postgres_enabled():
         return _ensured
@@ -58,7 +60,115 @@ def init_postgres() -> bool:
                 is_active     BOOLEAN NOT NULL DEFAULT TRUE
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pinned_trades (
+                id            TEXT PRIMARY KEY,
+                user_id       TEXT NOT NULL,
+                ticker        TEXT NOT NULL,
+                company_name  TEXT NOT NULL,
+                trade_type    TEXT NOT NULL CHECK (trade_type IN ('BTST','Recommendation')),
+                verdict       TEXT NOT NULL,
+                entry_price   DOUBLE PRECISION NOT NULL,
+                target_price  DOUBLE PRECISION NOT NULL,
+                stop_loss     DOUBLE PRECISION NOT NULL,
+                risk_reward   DOUBLE PRECISION NOT NULL,
+                confidence    DOUBLE PRECISION NOT NULL,
+                pinned_at     TEXT NOT NULL,             -- ISO-8601
+                note          TEXT NOT NULL DEFAULT ''
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pine_strategies (
+                id           TEXT PRIMARY KEY,
+                user_id      TEXT NOT NULL,
+                name         TEXT NOT NULL,
+                description  TEXT NOT NULL DEFAULT '',
+                script       TEXT NOT NULL,
+                conditions   TEXT NOT NULL DEFAULT '[]', -- JSON array
+                is_builtin   BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at   TEXT NOT NULL,              -- ISO-8601
+                updated_at   TEXT NOT NULL
+            )
+        """)
         conn.commit()
+    _import_sqlite_if_needed()
     _ensured = True
-    log.info("Postgres users table ready")
+    log.info("Postgres tables ready")
     return True
+
+
+def _import_sqlite_if_needed() -> None:
+    """
+    One-time copy of existing SQLite rows into Postgres, so upgrading
+    deployments (Render disk, local dev) keep their trades and strategies.
+    Guarded by a marker row — never re-imports, even if the user later
+    deletes everything from Postgres.
+    """
+    try:
+        from database import get_conn   # local import: only needed for the legacy source
+    except Exception:
+        return
+
+    marker_done_at = datetime.now(timezone.utc).isoformat()
+
+    with get_pg() as pg:
+        pg.execute("""
+            CREATE TABLE IF NOT EXISTS pg_migration_meta (
+                key     TEXT PRIMARY KEY,
+                done_at TEXT NOT NULL
+            )
+        """)
+        pg.commit()
+        if pg.execute(
+            "SELECT 1 FROM pg_migration_meta WHERE key = %s", ("sqlite_import_v1",)
+        ).fetchone():
+            return
+
+        imported = {"pinned_trades": 0, "pine_strategies": 0}
+        try:
+            sqlite_conn = get_conn()
+            trades = sqlite_conn.execute("SELECT * FROM pinned_trades").fetchall()
+            strats = sqlite_conn.execute("SELECT * FROM pine_strategies").fetchall()
+        except Exception as e:
+            log.warning("SQLite source unavailable for import (%s) — marking done", e)
+            pg.execute(
+                "INSERT INTO pg_migration_meta (key, done_at) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                ("sqlite_import_v1", marker_done_at),
+            )
+            pg.commit()
+            return
+
+        for r in trades:
+            row = dict(r)
+            pg.execute("""
+                INSERT INTO pinned_trades
+                    (id, user_id, ticker, company_name, trade_type, verdict,
+                     entry_price, target_price, stop_loss, risk_reward, confidence,
+                     pinned_at, note)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (id) DO NOTHING
+            """, (row["id"], row["user_id"], row["ticker"], row["company_name"],
+                  row["trade_type"], row["verdict"], row["entry_price"],
+                  row["target_price"], row["stop_loss"], row["risk_reward"],
+                  row["confidence"], row["pinned_at"], row["note"]))
+            imported["pinned_trades"] += 1
+
+        for r in strats:
+            row = dict(r)
+            pg.execute("""
+                INSERT INTO pine_strategies
+                    (id, user_id, name, description, script, conditions,
+                     is_builtin, created_at, updated_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (id) DO NOTHING
+            """, (row["id"], row["user_id"], row["name"], row["description"],
+                  row["script"], row["conditions"], bool(row["is_builtin"]),
+                  row["created_at"], row["updated_at"]))
+            imported["pine_strategies"] += 1
+
+        pg.execute(
+            "INSERT INTO pg_migration_meta (key, done_at) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            ("sqlite_import_v1", marker_done_at),
+        )
+        pg.commit()
+        log.info("SQLite → Postgres import done: %s", imported)

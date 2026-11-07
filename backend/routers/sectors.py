@@ -110,6 +110,11 @@ async def _stock_snapshot(ticker: str) -> dict | None:
     dates = [r[0] for r in rows]
     flow_1d = flows.get(dates[-1])
     flow_5d = sum(flows.get(d, 0.0) for d in dates[-5:])
+    # activity: 20d average volume, today's volume ratio and traded value
+    vols = [r[2] for r in rows]
+    recent = vols[-20:] or [0]
+    avg_vol = sum(recent) / len(recent)
+    turnover = closes[-1] * vols[-1] / FLOW_DIV
     return {
         "ticker": ticker,
         "date": dates[-1],
@@ -117,7 +122,10 @@ async def _stock_snapshot(ticker: str) -> dict | None:
         "pct_1d": _pct(closes[-1], closes[-2]),
         "pct_5d": _pct(closes[-1], closes[-6]) if len(closes) >= 6 else None,
         "pct_1m": _pct(closes[-1], closes[-22]) if len(closes) >= 22 else None,
-        "volume": rows[-1][2],
+        "volume": vols[-1],
+        "avg_volume_20d": int(avg_vol),
+        "volume_ratio": round(vols[-1] / avg_vol, 2) if avg_vol else None,
+        "turnover_1d_cr": round(turnover, 2),
         "flow_1d_cr": round(flow_1d, 2) if flow_1d is not None else None,
         "flow_5d_cr": round(flow_5d, 2),
     }
@@ -173,6 +181,11 @@ async def sectors_overview():
         pct_1ds = [m["pct_1d"] for m in members if m["pct_1d"] is not None]
         flow_1d = round(sum(m["flow_1d_cr"] or 0.0 for m in members), 2)
         flow_5d = round(sum(m["flow_5d_cr"] or 0.0 for m in members), 2)
+        # activity: aggregate traded value + volume ratio (Σvol / Σ20d-avg-vol)
+        tot_vol = sum(m["volume"] or 0 for m in members)
+        tot_avg_vol = sum(m.get("avg_volume_20d") or 0 for m in members)
+        turnover_1d = round(sum(m.get("turnover_1d_cr") or 0.0 for m in members), 2)
+        most_active = max(members, key=lambda m: m.get("turnover_1d_cr") or 0.0)
         adv = sum(1 for p in pct_1ds if p > 0)
         dec = sum(1 for p in pct_1ds if p < 0)
         gainers = [m for m in members if m["pct_1d"] is not None]
@@ -205,6 +218,15 @@ async def sectors_overview():
             "constituents": len(members),
             "advancers": adv,
             "decliners": dec,
+            "volume_1d": tot_vol,
+            "turnover_1d_cr": turnover_1d,
+            "volume_ratio": round(tot_vol / tot_avg_vol, 2) if tot_avg_vol else None,
+            "most_active": {
+                "ticker": most_active["ticker"],
+                "turnover_1d_cr": most_active.get("turnover_1d_cr"),
+                "volume_ratio": most_active.get("volume_ratio"),
+                "pct_1d": most_active.get("pct_1d"),
+            } if most_active else None,
             "flow_1d_cr": flow_1d,
             "flow_5d_cr": flow_5d,
             "top_gainer": ({k: top_gainer[k] for k in ("ticker", "pct_1d")} if top_gainer else None),
@@ -235,10 +257,13 @@ async def sectors_overview():
         "unchanged": sum(1 for p in all_pcts if p == 0),
         "total_flow_1d_cr": round(sum(m["flow_1d_cr"] or 0.0 for m in all_members), 2),
         "total_flow_5d_cr": round(sum(m["flow_5d_cr"] or 0.0 for m in all_members), 2),
+        "total_turnover_1d_cr": round(sum(m.get("turnover_1d_cr") or 0.0 for m in all_members), 2),
         "scanned": len(all_members),
         "sectors": sectors,
     }
 
     # as_of = latest session date seen across constituents
-    cache.set("sectors-overview", out, ttl=300)
+    # 10-min TTL: data is daily-grain, so nothing is lost, and a full rescan
+    # (~50 stock + 8 index fetches) happens at most 6×/hour instead of 12×.
+    cache.set("sectors-overview", out, ttl=600)
     return out

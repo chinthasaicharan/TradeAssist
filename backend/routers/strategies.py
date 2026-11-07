@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator, model_validator
 
 import cache
-from database import get_conn
+from db_postgres import get_pg
 from routers.auth import get_optional_user
 from strategy_engine import (
     INDICATORS,
@@ -118,9 +118,9 @@ def _finalize(body: StrategyIn) -> tuple[str, str]:
 
 
 def _get_strategy(strategy_id: str, uid: str):
-    with get_conn() as conn:
+    with get_pg() as conn:
         return conn.execute(
-            "SELECT * FROM pine_strategies WHERE id=? AND user_id=?", (strategy_id, uid)
+            "SELECT * FROM pine_strategies WHERE id=%s AND user_id=%s", (strategy_id, uid)
         ).fetchone()
 
 
@@ -171,9 +171,9 @@ BUILTIN_STRATEGIES = [
 @router.get("/api/strategies", response_model=list[StrategyOut])
 def list_strategies(user: Annotated[Optional[dict], Depends(get_optional_user)]):
     uid = user["id"] if user else ANON_USER
-    with get_conn() as conn:
+    with get_pg() as conn:
         rows = conn.execute(
-            "SELECT * FROM pine_strategies WHERE user_id = ? ORDER BY is_builtin DESC, created_at DESC",
+            "SELECT * FROM pine_strategies WHERE user_id = %s ORDER BY is_builtin DESC, created_at DESC",
             (uid,),
         ).fetchall()
     user_strats = [_row(r) for r in rows]
@@ -193,13 +193,13 @@ def create_strategy(body: StrategyIn, user: Annotated[Optional[dict], Depends(ge
     uid = user["id"] if user else ANON_USER
     now, new_id = datetime.now(timezone.utc).isoformat(), str(uuid.uuid4())
     script, conds_json = _finalize(body)
-    with get_conn() as conn:
+    with get_pg() as conn:
         conn.execute(
-            "INSERT INTO pine_strategies (id,user_id,name,description,script,conditions,is_builtin,created_at,updated_at) VALUES (?,?,?,?,?,?,0,?,?)",
+            "INSERT INTO pine_strategies (id,user_id,name,description,script,conditions,is_builtin,created_at,updated_at) VALUES (%s,%s,%s,%s,%s,%s,FALSE,%s,%s)",
             (new_id, uid, body.name, body.description, script, conds_json, now, now),
         )
         conn.commit()
-        row = conn.execute("SELECT * FROM pine_strategies WHERE id=?", (new_id,)).fetchone()
+        row = conn.execute("SELECT * FROM pine_strategies WHERE id=%s", (new_id,)).fetchone()
     return _row(row)
 
 
@@ -209,24 +209,24 @@ def update_strategy(strategy_id: str, body: StrategyIn,
     uid = user["id"] if user else ANON_USER
     now = datetime.now(timezone.utc).isoformat()
     script, conds_json = _finalize(body)
-    with get_conn() as conn:
+    with get_pg() as conn:
         result = conn.execute(
-            "UPDATE pine_strategies SET name=?,description=?,script=?,conditions=?,updated_at=? WHERE id=? AND user_id=? AND is_builtin=0",
+            "UPDATE pine_strategies SET name=%s,description=%s,script=%s,conditions=%s,updated_at=%s WHERE id=%s AND user_id=%s AND is_builtin=FALSE",
             (body.name, body.description, script, conds_json, now, strategy_id, uid),
         )
         conn.commit()
         if result.rowcount == 0:
             raise HTTPException(404, "Strategy not found or is a built-in")
-        row = conn.execute("SELECT * FROM pine_strategies WHERE id=?", (strategy_id,)).fetchone()
+        row = conn.execute("SELECT * FROM pine_strategies WHERE id=%s", (strategy_id,)).fetchone()
     return _row(row)
 
 
 @router.delete("/api/strategies/{strategy_id}", status_code=204)
 def delete_strategy(strategy_id: str, user: Annotated[Optional[dict], Depends(get_optional_user)]):
     uid = user["id"] if user else ANON_USER
-    with get_conn() as conn:
+    with get_pg() as conn:
         result = conn.execute(
-            "DELETE FROM pine_strategies WHERE id=? AND user_id=? AND is_builtin=0",
+            "DELETE FROM pine_strategies WHERE id=%s AND user_id=%s AND is_builtin=FALSE",
             (strategy_id, uid),
         )
         conn.commit()
@@ -240,9 +240,9 @@ def fork_strategy(strategy_id: str, user: Annotated[Optional[dict], Depends(get_
     now, new_id = datetime.now(timezone.utc).isoformat(), str(uuid.uuid4())
     source: dict | None = next((b for b in BUILTIN_STRATEGIES if b["id"] == strategy_id), None)
     if source is None:
-        with get_conn() as conn:
+        with get_pg() as conn:
             row = conn.execute(
-                "SELECT * FROM pine_strategies WHERE id=? AND user_id=?", (strategy_id, uid)
+                "SELECT * FROM pine_strategies WHERE id=%s AND user_id=%s", (strategy_id, uid)
             ).fetchone()
         if row is None:
             raise HTTPException(404, "Strategy not found")
@@ -252,14 +252,14 @@ def fork_strategy(strategy_id: str, user: Annotated[Optional[dict], Depends(get_
         conditions = raw_conds or "[]"
     else:
         conditions = json.dumps(raw_conds or [])
-    with get_conn() as conn:
+    with get_pg() as conn:
         conn.execute(
-            "INSERT INTO pine_strategies (id,user_id,name,description,script,conditions,is_builtin,created_at,updated_at) VALUES (?,?,?,?,?,?,0,?,?)",
+            "INSERT INTO pine_strategies (id,user_id,name,description,script,conditions,is_builtin,created_at,updated_at) VALUES (%s,%s,%s,%s,%s,%s,FALSE,%s,%s)",
             (new_id, uid, f"Copy of {source['name']}", source.get("description",""),
              source["script"], conditions, now, now),
         )
         conn.commit()
-        row = conn.execute("SELECT * FROM pine_strategies WHERE id=?", (new_id,)).fetchone()
+        row = conn.execute("SELECT * FROM pine_strategies WHERE id=%s", (new_id,)).fetchone()
     return _row(row)
 
 

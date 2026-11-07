@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  getFnoStatus, connectFno, disconnectFno, getFnoExpiries, getFnoAnalysis, suggestFno,
+  getFnoStatus, getFnoConfig, saveFnoConfig, deleteFnoConfig, connectFno, disconnectFno,
+  getFnoExpiries, getFnoAnalysis, suggestFno,
 } from '../api'
+import { useAuth } from '../AuthContext'
 import type {
   FnoAnalysisResponse, FnoSuggestion, FnoStrikeRow,
 } from '../types'
@@ -132,67 +134,194 @@ function ChainTable({ data }: { data: FnoAnalysisResponse }) {
   )
 }
 
-// ── connect / setup ──────────────────────────────────────────────────────────
-function SetupCard() {
+// ── per-account Kotak key config ─────────────────────────────────────────────
+function AccountConfigCard() {
   const qc = useQueryClient()
-  const [open, setOpen] = useState(false)
+  const { user } = useAuth()
+  const [editing, setEditing] = useState(false)
+  const [key, setKey] = useState('')
+  const [env, setEnv] = useState('prod')
+  const [showConnect, setShowConnect] = useState(false)
   const [mobile, setMobile] = useState('')
   const [ucc, setUcc] = useState('')
   const [totp, setTotp] = useState('')
   const [mpin, setMpin] = useState('')
   const [error, setError] = useState('')
 
-  const mut = useMutation({
+  const { data: cfg } = useQuery({
+    queryKey: ['fno-config'],
+    queryFn: getFnoConfig,
+    staleTime: 15_000,
+  })
+
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ['fno-status'] })
+    qc.invalidateQueries({ queryKey: ['fno-config'] })
+  }
+
+  const saveMut = useMutation({
+    mutationFn: () => saveFnoConfig(key.trim(), env),
+    onSuccess: () => {
+      setError(''); setEditing(false); setKey(''); invalidate()
+    },
+    onError: (e) => setError(apiError(e)),
+  })
+
+  const delMut = useMutation({
+    mutationFn: deleteFnoConfig,
+    onSuccess: () => { setError(''); invalidate() },
+    onError: (e) => setError(apiError(e)),
+  })
+
+  const connectMut = useMutation({
     mutationFn: () => connectFno(mobile, ucc, totp, mpin),
-    onSuccess: () => { setError(''); qc.invalidateQueries({ queryKey: ['fno-status'] }); setOpen(false) },
+    onSuccess: () => { setError(''); setShowConnect(false); invalidate() },
+    onError: (e) => setError(apiError(e)),
+  })
+
+  const discMut = useMutation({
+    mutationFn: disconnectFno,
+    onSuccess: () => { setError(''); invalidate() },
     onError: (e) => setError(apiError(e)),
   })
 
   const inputCls = 'w-full bg-zinc-950 border border-white/[0.1] rounded-lg px-3 py-2 text-sm text-white placeholder-zinc-600 focus:outline-none focus:border-brand-500/60'
+  const selCls = 'bg-zinc-950 border border-white/[0.1] rounded-lg px-2.5 py-2 text-sm text-zinc-200 focus:outline-none focus:border-brand-500/60'
+
+  // logged out — key is stored per account, so it needs a session
+  if (!user) {
+    return (
+      <div className="panel p-5 space-y-3 max-w-2xl">
+        <h2 className="text-sm font-semibold text-white">Kotak Neo — per-account setup</h2>
+        <p className="text-xs text-zinc-500 leading-relaxed">
+          Your Kotak Trade API consumer key is saved to <span className="text-zinc-300">your account</span> (not
+          shared, not in code). Login with the <span className="text-zinc-300 font-semibold">Login button (top right)</span>,
+          then come back here to paste your key.
+        </p>
+        <ol className="text-xs text-zinc-400 space-y-1.5 list-decimal list-inside leading-relaxed">
+          <li>Open the <span className="text-zinc-200 font-semibold">NEO app → More → Trade API → Generate application</span> and copy the token.</li>
+          <li>Login here, paste the token under <span className="text-zinc-200 font-semibold">Kotak API settings</span> — done.</li>
+        </ol>
+      </div>
+    )
+  }
+
+  const hasKey = !!cfg?.has_key
 
   return (
     <div className="panel p-5 space-y-4 max-w-2xl">
-      <div>
-        <h2 className="text-sm font-semibold text-white">Connect Kotak Neo</h2>
-        <p className="text-xs text-zinc-500 mt-1">
-          The FnO desk reads option chains straight from Kotak Neo's Trade API. One-time setup:
-        </p>
-      </div>
-      <ol className="text-xs text-zinc-400 space-y-1.5 list-decimal list-inside leading-relaxed">
-        <li>Open the <span className="text-zinc-200 font-semibold">NEO app → More → Trade API → Generate application</span> and copy the token.</li>
-        <li>Add it to <span className="font-mono text-brand-400">backend/.env</span> as <span className="font-mono text-brand-400">KOTAK_CONSUMER_KEY=…</span> and restart the backend.</li>
-        <li>(Optional) connect a full session below for quotes-backed features — needs mobile no., UCC, a live TOTP and your MPIN.</li>
-      </ol>
-      <div className="bg-zinc-950/60 border border-white/[0.06] rounded-lg px-3 py-2.5 font-mono text-[11px] text-zinc-400">
-        KOTAK_CONSUMER_KEY=your-token-from-neo-app
-      </div>
-
-      <button
-        className="text-xs font-semibold text-brand-400 hover:text-brand-300"
-        onClick={() => setOpen(v => !v)}
-      >
-        {open ? 'Hide session login ▲' : 'Have a consumer key? Login with TOTP + MPIN ▼'}
-      </button>
-
-      {open && (
-        <div className="space-y-2.5">
-          <div className="grid grid-cols-2 gap-2.5">
-            <input className={inputCls} placeholder="Mobile (+91…)" value={mobile} onChange={e => setMobile(e.target.value)} />
-            <input className={inputCls} placeholder="UCC (client code)" value={ucc} onChange={e => setUcc(e.target.value)} />
-            <input className={inputCls} placeholder="TOTP (live 6-digit)" value={totp} onChange={e => setTotp(e.target.value)} />
-            <input className={inputCls} placeholder="MPIN" type="password" value={mpin} onChange={e => setMpin(e.target.value)} />
-          </div>
-          {error && <p className="text-xs text-red-400 bg-red-950/60 border border-red-900/50 rounded-lg px-3 py-2">{error}</p>}
-          <button
-            className="px-4 py-2 text-xs font-bold bg-brand-600 hover:bg-brand-500 text-white rounded-lg transition-colors disabled:opacity-50"
-            disabled={!mobile || !ucc || !totp || !mpin || mut.isPending}
-            onClick={() => mut.mutate()}
-          >
-            {mut.isPending ? 'Connecting…' : 'Connect session'}
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div>
+          <h2 className="text-sm font-semibold text-white">Kotak API settings</h2>
+          <p className="text-xs text-zinc-500 mt-1">
+            Stored on your account ({user.username}) in the database — masked everywhere else.
+          </p>
+        </div>
+        {hasKey && !editing && (
+          <button className="text-xs font-semibold text-brand-400 hover:text-brand-300" onClick={() => setEditing(true)}>
+            Replace key
           </button>
-          <p className="text-[10px] text-zinc-600">Credentials are used once for login and never stored.</p>
+        )}
+      </div>
+
+      {hasKey && !editing && (
+        <div className="bg-zinc-950/60 border border-white/[0.06] rounded-lg px-3.5 py-3 flex items-center justify-between gap-3 flex-wrap">
+          <div className="text-xs space-y-0.5">
+            <p className="text-zinc-300 font-mono">{cfg?.masked_key}</p>
+            <p className="text-zinc-600">
+              env: <span className="text-zinc-400">{cfg?.environment}</span>
+              {cfg?.updated_at && <> · saved {new Date(cfg.updated_at).toLocaleDateString()}</>}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {cfg?.logged_in && (
+              <button onClick={() => delMut.mutate()}
+                      className="text-[11px] text-zinc-500 hover:text-red-400 px-2 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
+                Remove
+              </button>
+            )}
+          </div>
         </div>
       )}
+
+      {(editing || !hasKey) && (
+        <div className="space-y-2.5">
+          <div>
+            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1.5">Consumer key</label>
+            <input className={inputCls} placeholder="Token from NEO app → More → Trade API"
+                   value={key} onChange={e => setKey(e.target.value)} spellCheck={false} />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1.5">Environment</label>
+            <select className={selCls} value={env} onChange={e => setEnv(e.target.value)}>
+              <option value="prod">prod</option>
+              <option value="uat">uat</option>
+            </select>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              className="px-4 py-2 text-xs font-bold bg-brand-600 hover:bg-brand-500 text-white rounded-lg transition-colors disabled:opacity-50"
+              disabled={key.trim().length < 8 || saveMut.isPending}
+              onClick={() => saveMut.mutate()}
+            >
+              {saveMut.isPending ? 'Saving…' : hasKey ? 'Replace key' : 'Save key'}
+            </button>
+            {hasKey && editing && (
+              <button className="text-xs text-zinc-400 hover:text-zinc-200 px-3 py-2 rounded-lg hover:bg-white/[0.06] transition-colors"
+                      onClick={() => { setEditing(false); setKey(''); setError('') }}>
+                Cancel
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {hasKey && (
+        <div className="border-t border-white/[0.06] pt-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <p className="text-xs text-zinc-400">
+              Session: {cfg?.logged_in === false
+                ? <span className="text-zinc-500">not connected</span>
+                : <span className="text-zinc-300">status on the chip above</span>}
+            </p>
+            <button
+              className="text-xs font-semibold text-brand-400 hover:text-brand-300"
+              onClick={() => setShowConnect(v => !v)}
+            >
+              {showConnect ? 'Hide session login ▲' : 'Connect session (TOTP + MPIN) ▼'}
+            </button>
+          </div>
+          {showConnect && (
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
+                <input className={inputCls} placeholder="Mobile (+91…)" value={mobile} onChange={e => setMobile(e.target.value)} />
+                <input className={inputCls} placeholder="UCC (client code)" value={ucc} onChange={e => setUcc(e.target.value)} />
+                <input className={inputCls} placeholder="TOTP (live 6-digit)" value={totp} onChange={e => setTotp(e.target.value)} />
+                <input className={inputCls} placeholder="MPIN" type="password" value={mpin} onChange={e => setMpin(e.target.value)} />
+              </div>
+              <button
+                className="px-4 py-2 text-xs font-bold bg-brand-600 hover:bg-brand-500 text-white rounded-lg transition-colors disabled:opacity-50"
+                disabled={!mobile || !ucc || !totp || !mpin || connectMut.isPending}
+                onClick={() => connectMut.mutate()}
+              >
+                {connectMut.isPending ? 'Connecting…' : 'Connect session'}
+              </button>
+              {connectMut.data && (
+                <p className="text-xs text-emerald-400">Session connected — market data now runs through it.</p>
+              )}
+              {connectMut.isSuccess && (
+                <button onClick={() => discMut.mutate()}
+                        className="text-[11px] text-zinc-500 hover:text-zinc-300 px-2 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
+                  Disconnect session
+                </button>
+              )}
+              <p className="text-[10px] text-zinc-600">Credentials are used once for login and never stored.</p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {error && <p className="text-xs text-red-400 bg-red-950/60 border border-red-900/50 rounded-lg px-3 py-2">{error}</p>}
     </div>
   )
 }
@@ -242,6 +371,7 @@ export function FnOPage() {
   const [underlying, setUnderlying] = useState('NIFTY')
   const [expiry, setExpiry] = useState<string>('')
   const [risk, setRisk] = useState('balanced')
+  const [showSetup, setShowSetup] = useState(false)
 
   const { data: status } = useQuery({
     queryKey: ['fno-status'],
@@ -252,7 +382,7 @@ export function FnOPage() {
   const { data: expiries } = useQuery({
     queryKey: ['fno-expiries', underlying],
     queryFn: () => getFnoExpiries(underlying),
-    enabled: !!status?.configured,
+    enabled: !!status?.has_key,
     staleTime: 30 * 60_000,
     retry: 1,
   })
@@ -260,7 +390,7 @@ export function FnOPage() {
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ['fno-analysis', underlying, expiry],
     queryFn: () => getFnoAnalysis(underlying, expiry || undefined),
-    enabled: !!status?.configured,
+    enabled: !!status?.has_key,
     staleTime: 60_000,
     retry: 0,
   })
@@ -269,12 +399,7 @@ export function FnOPage() {
     mutationFn: () => suggestFno(underlying, expiry || data?.expiry || null, risk),
   })
 
-  const discMut = useMutation({
-    mutationFn: disconnectFno,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['fno-status'] }),
-  })
-
-  const ready = !!status?.configured
+  const ready = !!status?.has_key
 
   return (
     <div className="space-y-4">
@@ -283,7 +408,7 @@ export function FnOPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-white">FnO Desk</h1>
           <p className="text-xs text-zinc-500 mt-1">
-            Option-chain positioning, analytics and AI trade suggestions — powered by Kotak Neo.
+            Option-chain positioning, analytics and AI trade suggestions — powered by your Kotak Neo key.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -291,25 +416,37 @@ export function FnOPage() {
             <span className={`text-[11px] px-2 py-1 rounded-full ring-1 ring-inset font-semibold ${
               status.connected
                 ? 'bg-emerald-500/10 text-emerald-400 ring-emerald-500/25'
-                : status.configured
+                : status.has_key
                   ? 'bg-amber-500/10 text-amber-400 ring-amber-500/25'
                   : 'bg-white/[0.06] text-zinc-400 ring-white/[0.08]'
             }`}>
-              {status.connected ? '● Kotak session connected' : status.configured ? '● Consumer key set' : '● Not configured'}
+              {status.connected
+                ? `● Session connected (${status.masked_key})`
+                : status.has_key
+                  ? `● Key saved (${status.masked_key})`
+                  : status.logged_in ? '● No key saved' : '● Login to configure'}
             </span>
           )}
           {status?.connected && (
-            <button onClick={() => discMut.mutate()}
-                    className="text-[11px] text-zinc-500 hover:text-zinc-300 px-2 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
+            <button
+              onClick={() => { disconnectFno().then(() => qc.invalidateQueries({ queryKey: ['fno-status'] })) }}
+              className="text-[11px] text-zinc-500 hover:text-zinc-300 px-2 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
               Disconnect
+            </button>
+          )}
+          {ready && (
+            <button
+              onClick={() => setShowSetup(v => !v)}
+              className="text-[11px] text-zinc-500 hover:text-zinc-300 px-2 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
+              {showSetup ? 'Hide settings' : 'Kotak settings'}
             </button>
           )}
         </div>
       </div>
 
-      {!ready ? (
-        <SetupCard />
-      ) : (
+      {(!ready || showSetup) && <AccountConfigCard />}
+
+      {ready && (
         <>
           {/* controls */}
           <div className="panel p-3.5 space-y-2.5">
@@ -350,7 +487,7 @@ export function FnOPage() {
             <div className="panel p-5">
               <p className="text-xs text-red-400">{apiError(error)}</p>
               <p className="text-[11px] text-zinc-600 mt-1.5">
-                If this says the key is missing, set <span className="font-mono">KOTAK_CONSUMER_KEY</span> in backend/.env and restart.
+                If your key was rejected, replace it under Kotak settings above.
               </p>
             </div>
           )}

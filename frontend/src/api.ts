@@ -8,7 +8,7 @@ import type {
   PineStrategy, PineStrategyIn, StrategyEvalResult, StrategyScanResponse, SwingResponse,
   SmartMoneyScanResponse, StockSummaryResponse,
   TokenResponse, AuthUser, SectorInfo, SectorsOverview,
-  FnoStatus, FnoAnalysisResponse, FnoSuggestion,
+  FnoStatus, FnoConfig, FnoAnalysisResponse, FnoSuggestion,
 } from './types'
 
 export const api = axios.create({
@@ -148,6 +148,17 @@ export const getSectorsOverview = () =>
 
 export const getFnoStatus = () =>
   api.get<FnoStatus>('/fno/status').then(r => r.data)
+
+export const getFnoConfig = () =>
+  api.get<FnoConfig>('/fno/config').then(r => r.data)
+
+export const saveFnoConfig = (consumer_key: string, environment: string) =>
+  api.put<{ saved: boolean; masked_key: string; environment: string }>('/fno/config', {
+    consumer_key, environment,
+  }).then(r => r.data)
+
+export const deleteFnoConfig = () =>
+  api.delete('/fno/config').then(r => r.data)
 
 export const connectFno = (mobile_number: string, ucc: string, totp: string, mpin: string) =>
   api.post('/fno/connect', { mobile_number, ucc, totp, mpin }).then(r => r.data)

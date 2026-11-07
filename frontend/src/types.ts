@@ -356,6 +356,9 @@ export interface SectorStock {
   pct_5d:      number | null
   pct_1m:      number | null
   volume:      number
+  avg_volume_20d?: number
+  volume_ratio?:   number | null
+  turnover_1d_cr?: number | null
   flow_1d_cr:  number | null
   flow_5d_cr:  number
 }
@@ -371,6 +374,10 @@ export interface SectorRow {
   constituents:   number
   advancers:      number
   decliners:      number
+  volume_1d?:     number
+  turnover_1d_cr?: number | null
+  volume_ratio?:   number | null
+  most_active?:    { ticker: string; turnover_1d_cr: number | null; volume_ratio: number | null; pct_1d: number | null } | null
   flow_1d_cr:     number
   flow_5d_cr:     number
   top_gainer:     { ticker: string; pct_1d: number } | null
@@ -394,6 +401,7 @@ export interface SectorsOverview {
   unchanged:          number
   total_flow_1d_cr:   number
   total_flow_5d_cr:   number
+  total_turnover_1d_cr?: number
   scanned:            number
   sectors:            SectorRow[]
 }
@@ -401,11 +409,22 @@ export interface SectorsOverview {
 // ── FnO desk (Kotak Neo) ──────────────────────────────────────────────────────
 
 export interface FnoStatus {
-  configured:        boolean
+  logged_in:         boolean
+  has_key:           boolean
+  masked_key:        string | null
+  environment:       string
   connected:         boolean
   package_installed: boolean
   index_underlyings: string[]
   stock_underlyings: string[]
+}
+
+export interface FnoConfig {
+  logged_in:   boolean
+  has_key:     boolean
+  masked_key:  string | null
+  environment: string
+  updated_at:  string | null
 }
 
 export interface FnoOptionSide {
