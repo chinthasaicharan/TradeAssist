@@ -9,6 +9,7 @@ import { fmt, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
 import type { MASignal, ChartPattern } from '../types'
 import { pinTrade, unpinTrade, isAlreadyPinned } from '../tradeTracker'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string; companyName?: string }
 
@@ -128,7 +129,7 @@ export function RecommendationPanel({ ticker, companyName }: Props) {
     return () => window.removeEventListener('ta_trades_updated', sync)
   }, [ticker])
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['recommendation', ticker],
     queryFn:  () => getRecommendation(ticker),
     enabled:  !!ticker,
@@ -167,12 +168,7 @@ export function RecommendationPanel({ ticker, companyName }: Props) {
   })
 
   if (isLoading) return <PanelSkeleton />
-  if (isError || !data) return (
-    <div className="panel">
-      <p className="panel-title">Probability & Recommendation</p>
-      <p className="text-red-400 text-sm">Failed to load recommendation data.</p>
-    </div>
-  )
+  if (isError || !data) return <SectionError label="Probability & Recommendation" message="failed to load" onRetry={refetch} />
 
   const cfg = REC_CFG[data.recommendation]
   const chartData = data.price_history.filter((_, i) => i % 2 === 0)

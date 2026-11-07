@@ -8,6 +8,7 @@ import {
 import { getChartData } from '../api'
 import { fmt, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string }
 type Interval = '5m' | '15m' | '30m' | '1d' | '1wk' | '1mo'
@@ -90,7 +91,7 @@ function ChartInner({ ticker }: Props) {
   const priceChart = useRef<IChartApi | null>(null)
   const subChart   = useRef<IChartApi | null>(null)
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['chart', ticker, interval],
     queryFn:  () => getChartData(ticker, interval as any),
     enabled:  !!ticker,
@@ -353,12 +354,7 @@ function ChartInner({ ticker }: Props) {
   useEffect(() => () => destroyCharts(), [ticker])
 
   if (isLoading) return <PanelSkeleton />
-  if (isError || !data) return (
-    <div className="panel">
-      <p className="panel-title">Advanced Chart</p>
-      <p className="text-yellow-400 text-sm">Chart data unavailable — backend may be waking up, try again in a moment.</p>
-    </div>
-  )
+  if (isError || !data) return <SectionError label="Advanced Chart" message="chart data unavailable — backend may be waking up" onRetry={refetch} />
 
   const lastBar  = data.bars?.[data.bars.length - 1]
   const rsiNow   = data.rsi

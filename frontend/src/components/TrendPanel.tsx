@@ -7,6 +7,7 @@ import { getTrend } from '../api'
 import { fmt, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
 import type { TrendSignal } from '../types'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string }
 
@@ -64,7 +65,7 @@ const CustomTooltip = ({ active, payload, label }: any) => {
 }
 
 export function TrendPanel({ ticker }: Props) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['trend', ticker],
     queryFn: () => getTrend(ticker),
     enabled: !!ticker,
@@ -73,12 +74,7 @@ export function TrendPanel({ ticker }: Props) {
 
   if (isLoading) return <PanelSkeleton />
   if (isError || !data) {
-    return (
-      <div className="panel">
-        <p className="panel-title">Trend Analysis</p>
-        <p className="text-red-400 text-sm">Failed to load trend data.</p>
-      </div>
-    )
+    return <SectionError label="Trend Analysis" message="failed to load" onRetry={refetch} />
   }
 
   const chartData = data.price_history.filter((_, i) => i % 2 === 0)

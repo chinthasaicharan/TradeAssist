@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { getStockSummary } from '../api'
 import { fmt, fmtCurrency, fmtPct, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string }
 
@@ -12,7 +13,7 @@ interface MetricItem {
 }
 
 export function FundamentalsPanel({ ticker }: Props) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['stock-summary', ticker],
     queryFn: () => getStockSummary(ticker),
     enabled: !!ticker,
@@ -23,12 +24,7 @@ export function FundamentalsPanel({ ticker }: Props) {
 
   if (isLoading) return <PanelSkeleton />
   if (isError || !fundamentals) {
-    return (
-      <div className="panel">
-        <p className="panel-title">Fundamentals</p>
-        <p className="text-red-400 text-sm">Failed to load fundamentals.</p>
-      </div>
-    )
+    return <SectionError label="Fundamentals" message="failed to load" onRetry={refetch} />
   }
 
   const metrics: MetricItem[] = [

@@ -7,6 +7,7 @@ import {
 import { getCashFlow } from '../api'
 import { fmt, fmtPct, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string }
 
@@ -53,7 +54,7 @@ function MetricRow({ label, value, isPercent = false, highlight = false }:
 export function CashFlowPanel({ ticker }: Props) {
   const [view, setView] = useState<'annual' | 'quarterly'>('annual')
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['cashflow', ticker],
     queryFn: () => getCashFlow(ticker),
     enabled: !!ticker,
@@ -61,12 +62,7 @@ export function CashFlowPanel({ ticker }: Props) {
   })
 
   if (isLoading) return <PanelSkeleton />
-  if (isError || !data) return (
-    <div className="panel">
-      <p className="panel-title">Cash Flow & Returns</p>
-      <p className="text-red-400 text-sm">Failed to load cash flow data.</p>
-    </div>
-  )
+  if (isError || !data) return <SectionError label="Cash Flow & Returns" message="failed to load" onRetry={refetch} />
 
   const series = view === 'annual' ? data.annual : data.quarterly
   const m = data.metrics

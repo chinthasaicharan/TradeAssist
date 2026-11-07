@@ -7,6 +7,7 @@ import { getSwing } from '../api'
 import { fmt, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
 import type { SwingFactor, SwingResponse } from '../types'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string; companyName?: string }
 
@@ -74,7 +75,7 @@ const ChartTip = ({ active, payload, label }: any) => {
 
 // ── Main panel ────────────────────────────────────────────────────────────
 export function SwingPanel({ ticker }: Props) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['swing', ticker],
     queryFn:  () => getSwing(ticker),
     enabled:  !!ticker,
@@ -82,12 +83,7 @@ export function SwingPanel({ ticker }: Props) {
   })
 
   if (isLoading) return <PanelSkeleton />
-  if (isError || !data) return (
-    <div className="panel">
-      <p className="panel-title">Swing Trade Analyser</p>
-      <p className="text-red-400 text-sm">Failed to load swing analysis.</p>
-    </div>
-  )
+  if (isError || !data) return <SectionError label="Swing Trade Analyser" message="failed to load" onRetry={refetch} />
 
   const cfg        = VCFG[data.verdict]
   const riskPct    = ((data.entry_price - data.stop_loss) / data.entry_price * 100)

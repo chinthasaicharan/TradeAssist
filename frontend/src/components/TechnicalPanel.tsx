@@ -7,6 +7,7 @@ import { getTechnical } from '../api'
 import { fmt, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
 import type { PriceLevel } from '../types'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string }
 
@@ -66,7 +67,7 @@ const CustomTooltip = ({ active, payload, label }: any) => {
 }
 
 export function TechnicalPanel({ ticker }: Props) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['technical', ticker],
     queryFn: () => getTechnical(ticker),
     enabled: !!ticker,
@@ -74,12 +75,7 @@ export function TechnicalPanel({ ticker }: Props) {
   })
 
   if (isLoading) return <PanelSkeleton />
-  if (isError || !data) return (
-    <div className="panel">
-      <p className="panel-title">Technical Analysis · Support & Resistance</p>
-      <p className="text-red-400 text-sm">Failed to load technical data.</p>
-    </div>
-  )
+  if (isError || !data) return <SectionError label="Technical Analysis · Support & Resistance" message="failed to load" onRetry={refetch} />
 
   const chartData = data.price_history.filter((_, i) => i % 2 === 0)
   const allLevels = [...data.support_levels, ...data.resistance_levels]

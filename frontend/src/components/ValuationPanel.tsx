@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { getValuation } from '../api'
 import { fmt, fmtPct, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string }
 
@@ -34,7 +35,7 @@ function Gauge({ value, max, label, color }: { value: number | null; max: number
 }
 
 export function ValuationPanel({ ticker }: Props) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['valuation', ticker],
     queryFn: () => getValuation(ticker),
     enabled: !!ticker,
@@ -42,12 +43,7 @@ export function ValuationPanel({ ticker }: Props) {
   })
 
   if (isLoading) return <PanelSkeleton />
-  if (isError || !data) return (
-    <div className="panel">
-      <p className="panel-title">Valuation</p>
-      <p className="text-red-400 text-sm">Failed to load valuation data.</p>
-    </div>
-  )
+  if (isError || !data) return <SectionError label="Valuation" message="failed to load" onRetry={refetch} />
 
   const cfg = VERDICT_CFG[data.verdict]
   const mosPct = data.margin_of_safety_pct

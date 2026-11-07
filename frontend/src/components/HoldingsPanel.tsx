@@ -3,6 +3,7 @@ import { getHoldings } from '../api'
 import { fmt, fmtLargeNum, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
 import type { HolderEntry } from '../types'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string }
 
@@ -55,12 +56,7 @@ export function HoldingsPanel({ ticker }: Props) {
   })
 
   if (isLoading) return <PanelSkeleton />
-  if (isError || !data) return (
-    <div className="panel">
-      <p className="panel-title">Institutional & MF Holdings</p>
-      <p className="text-yellow-500 text-sm">Holdings data not available for this ticker.</p>
-    </div>
-  )
+  if (isError || !data) return <SectionError label="Institutional & MF Holdings" message="holdings data not available for this ticker" />
 
   const hasData = data.pct_institutional != null || data.top_institutions.length > 0 || data.top_mutual_funds.length > 0
 

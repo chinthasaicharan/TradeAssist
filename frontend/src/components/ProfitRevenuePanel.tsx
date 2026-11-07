@@ -7,6 +7,7 @@ import {
 import { getFinancials } from '../api'
 import { SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string }
 
@@ -36,7 +37,7 @@ const CustomTooltip = ({ active, payload, label }: any) => {
 export function ProfitRevenuePanel({ ticker }: Props) {
   const [view, setView] = useState<'annual' | 'quarterly'>('annual')
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['financials', ticker],
     queryFn: () => getFinancials(ticker),
     enabled: !!ticker,
@@ -45,12 +46,7 @@ export function ProfitRevenuePanel({ ticker }: Props) {
 
   if (isLoading) return <PanelSkeleton />
   if (isError || !data) {
-    return (
-      <div className="panel">
-        <p className="panel-title">Revenue & Profit</p>
-        <p className="text-red-400 text-sm">Failed to load financial data.</p>
-      </div>
-    )
+    return <SectionError label="Revenue & Profit" message="failed to load" onRetry={refetch} />
   }
 
   const series = view === 'annual' ? data.annual : data.quarterly

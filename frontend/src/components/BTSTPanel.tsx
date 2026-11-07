@@ -9,6 +9,7 @@ import { fmt, SYM } from '../utils'
 import { PanelSkeleton } from './Skeleton'
 import type { BTSTSignal } from '../types'
 import { pinTrade, unpinTrade, isAlreadyPinned } from '../tradeTracker'
+import { SectionError } from './SectionError'
 
 interface Props { ticker: string; companyName?: string }
 
@@ -137,7 +138,7 @@ export function BTSTPanel({ ticker, companyName }: Props) {
     },
   })
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['btst', ticker],
     queryFn:  () => getBTST(ticker),
     enabled:  !!ticker,
@@ -145,12 +146,7 @@ export function BTSTPanel({ ticker, companyName }: Props) {
   })
 
   if (isLoading) return <PanelSkeleton />
-  if (isError || !data) return (
-    <div className="panel">
-      <p className="panel-title">BTST Analysis</p>
-      <p className="text-red-400 text-sm">Failed to load BTST data.</p>
-    </div>
-  )
+  if (isError || !data) return <SectionError label="BTST Analysis" message="failed to load" onRetry={refetch} />
 
   const cfg = VERDICT_CFG[data.verdict]
   const riskPct   = ((data.entry_price - data.stop_loss)  / data.entry_price * 100)

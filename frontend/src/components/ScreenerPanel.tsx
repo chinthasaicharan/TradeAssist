@@ -4,6 +4,7 @@ import { getScreener } from '../api'
 import { fmtCurrency, fmt } from '../utils'
 import { PanelSkeleton } from './Skeleton'
 import type { SimilarStock } from '../types'
+import { SectionError } from './SectionError'
 
 interface Props {
   ticker: string
@@ -16,7 +17,7 @@ export function ScreenerPanel({ ticker, onSelect }: Props) {
   const [sortKey, setSortKey] = useState<SortKey>('similarity_score')
   const [sortAsc, setSortAsc] = useState(false)
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['screener', ticker],
     queryFn: () => getScreener(ticker),
     enabled: !!ticker,
@@ -29,12 +30,7 @@ export function ScreenerPanel({ ticker, onSelect }: Props) {
 
   if (isLoading) return <PanelSkeleton />
   if (isError || !data) {
-    return (
-      <div className="panel">
-        <p className="panel-title">Similar Stocks Screener</p>
-        <p className="text-red-400 text-sm">Failed to load screener data.</p>
-      </div>
-    )
+    return <SectionError label="Similar Stocks Screener" message="failed to load" onRetry={refetch} />
   }
 
   const sorted = [...data.similar].sort((a, b) => {

@@ -58,22 +58,19 @@ export function QuoteHeader({ ticker }: Props) {
   if (isError || !quote) {
     const alreadyNSE = ticker.endsWith('.NS') || ticker.endsWith('.BO')
     return (
-      <div className="panel border-red-800">
-        <div className="flex items-center justify-between gap-4">
-          <p className="text-red-400 text-sm">
-            Failed to load quote for <strong>{ticker}</strong>.{' '}
-            {alreadyNSE
-              ? 'Yahoo Finance may be temporarily rate-limited. Try again in a few seconds.'
-              : <>For Indian stocks use NSE format e.g. <strong>RELIANCE.NS</strong></>
-            }
-          </p>
-          <button
-            onClick={() => refetch()}
-            className="shrink-0 text-xs px-2.5 py-1.5 bg-white/[0.06] hover:bg-white/[0.1] text-zinc-300 rounded-lg transition-colors"
-          >
-            Retry
-          </button>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.03] px-4 py-2.5">
+        <p className="text-xs text-zinc-500 min-w-0">
+          <span className="font-mono font-medium text-zinc-300">{ticker}</span>
+          {alreadyNSE
+            ? ' — quote unavailable right now (Yahoo Finance rate-limit). Auto-retries; other sections unaffected.'
+            : <> — not found. For Indian stocks use NSE format e.g. <span className="font-mono text-zinc-300">RELIANCE.NS</span></>}
+        </p>
+        <button
+          onClick={() => refetch()}
+          className="shrink-0 text-xs px-2.5 py-1 bg-white/[0.06] hover:bg-white/[0.1] text-zinc-300 rounded-lg transition-colors"
+        >
+          Retry
+        </button>
       </div>
     )
   }
