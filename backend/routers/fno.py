@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 import cache
 import fno_ai
 import fno_analysis
+import fno_strategies
 import kotak_client
 from database import get_conn
 from ratelimit import limiter
@@ -46,6 +47,12 @@ class SuggestIn(BaseModel):
     underlying: str
     expiry: str | None = None
     risk_profile: str = "balanced"   # conservative | balanced | aggressive
+
+
+class FindIn(BaseModel):
+    underlyings: list[str] = []      # default: the index set
+    expiry: str | None = None
+    risk_profile: str = "balanced"
 
 
 def _uid(user: Optional[dict]) -> str:
@@ -264,6 +271,52 @@ async def fno_analysis_ep(user: Annotated[Optional[dict], Depends(get_optional_u
         "strikes": chain["strikes"],
         **analysis,
     }
+
+
+# ── Strategy finder (scan underlyings → best-fit option strategy) ────────────
+
+@router.post("/api/fno/find-strategy")
+@limiter.limit("6/minute")
+async def fno_find_strategy(body: FindIn, request: Request,
+                            user: Annotated[Optional[dict], Depends(get_optional_user)]):
+    uid, cfg = _require_key(user)
+    risk = body.risk_profile if body.risk_profile in ("conservative", "balanced", "aggressive") else "balanced"
+
+    unds = [u.strip().upper() for u in body.underlyings if u and u.strip()][:8]
+    if not unds:
+        unds = list(fno_analysis.INDEX_UNDERLYINGS[:5])
+
+    out: list[dict] = []
+    for u in unds:
+        try:
+            chain, analysis = await _chain_and_analysis(uid, cfg, u, body.expiry)
+            strat = fno_strategies.best_strategy(chain, analysis, risk)
+            item = {
+                "underlying": u,
+                "expiry": chain.get("expiry"),
+                "spot": chain.get("spot"),
+                "spot_est": chain.get("spot_est"),
+                "lot_size": chain.get("lot_size"),
+                "sentiment": analysis.get("sentiment"),
+                "sentiment_score": analysis.get("sentiment_score"),
+                "pcr_oi": analysis.get("pcr_oi"),
+                "max_pain": analysis.get("max_pain"),
+                "strategy": strat,
+            }
+            if strat is None:
+                item["note"] = fno_strategies.no_setup_note(analysis, risk)
+            out.append(item)
+        except HTTPException as e:
+            out.append({"underlying": u, "error": e.detail})
+        except Exception as e:
+            out.append({"underlying": u, "error": f"scan failed: {e}"})
+        if len(unds) > 1:
+            await asyncio.sleep(0.4)   # pace Neo calls across underlyings
+
+    with_strats = [r for r in out if r.get("strategy")]
+    without = [r for r in out if not r.get("strategy")]
+    with_strats.sort(key=lambda r: abs(r.get("sentiment_score") or 0), reverse=True)
+    return {"results": with_strats + without, "risk_profile": risk, "scanned": len(out)}
 
 
 # ── GenAI suggestions ────────────────────────────────────────────────────────

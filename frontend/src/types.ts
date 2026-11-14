@@ -507,6 +507,53 @@ export interface FnoSuggestion {
   generated_at:    string
 }
 
+// ── FnO strategy finder ──────────────────────────────────────────────────────
+
+export interface FnoStrategyLeg {
+  action: string          // BUY | SELL
+  option: string          // CE | PE
+  strike: number
+  ltp:    number | null
+}
+
+export interface FnoStrategy {
+  name:              string
+  view:              string
+  risk_level:        string   // defined | unlimited
+  legs:              FnoStrategyLeg[]
+  net_points:        number | null
+  max_profit_points: number | null
+  max_loss_points:   number | null   // null = unlimited
+  breakeven:         number | null
+  breakevens?:       number[]
+  net_rupees?:       number | null
+  max_profit_rupees?: number | null
+  max_loss_rupees?:  number | null
+  rationale:         string
+  risk:              string
+}
+
+export interface FnoFinderRow {
+  underlying:      string
+  expiry?:         string | null
+  spot?:           number | null
+  spot_est?:       number | null
+  lot_size?:       number | null
+  sentiment?:      string
+  sentiment_score?: number
+  pcr_oi?:         number | null
+  max_pain?:       number | null
+  strategy?:       FnoStrategy | null
+  note?:           string
+  error?:          string
+}
+
+export interface FnoFinderResponse {
+  results:      FnoFinderRow[]
+  risk_profile: string
+  scanned:      number
+}
+
 // ── Swing Trade Analyser ──────────────────────────────────────────────────────
 
 export interface SwingFactor {

@@ -2,11 +2,11 @@ import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   getFnoStatus, getFnoConfig, saveFnoConfig, deleteFnoConfig, connectFno, disconnectFno,
-  getFnoExpiries, getFnoAnalysis, suggestFno,
+  getFnoExpiries, getFnoAnalysis, suggestFno, findFnoStrategies,
 } from '../api'
 import { useAuth } from '../AuthContext'
 import type {
-  FnoAnalysisResponse, FnoSuggestion, FnoStrikeRow,
+  FnoAnalysisResponse, FnoSuggestion, FnoStrikeRow, FnoFinderRow, FnoStrategy,
 } from '../types'
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -365,6 +365,178 @@ function SuggestionCards({ s }: { s: FnoSuggestion }) {
   )
 }
 
+// ── strategy finder ──────────────────────────────────────────────────────────
+function StrategyCard({ row }: { row: FnoFinderRow }) {
+  const s: FnoStrategy | null = row.strategy ?? null
+  return (
+    <div className={`rounded-xl border p-3.5 space-y-2 ${
+      row.error
+        ? 'bg-white/[0.02] border-white/[0.06]'
+        : s?.risk_level === 'unlimited'
+          ? 'bg-amber-500/[0.04] border-amber-500/20'
+          : 'bg-emerald-500/[0.04] border-emerald-500/15'
+    }`}>
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-sm font-bold font-mono text-white">{row.underlying}</span>
+        {row.sentiment && (
+          <span className={`text-[11px] px-2 py-0.5 rounded-full ring-1 ring-inset font-semibold ${sentimentCls(row.sentiment)}`}>
+            {row.sentiment} {(row.sentiment_score ?? 0) > 0 ? '+' : ''}{row.sentiment_score}
+          </span>
+        )}
+        {row.spot != null && <span className="text-[11px] text-zinc-500 tabular-nums">spot {fmtPrice(row.spot)}</span>}
+        <span className="ml-auto text-[10px] text-zinc-600 font-mono">{row.expiry}</span>
+      </div>
+
+      {row.error ? (
+        <p className="text-xs text-red-400/90">{row.error}</p>
+      ) : s ? (
+        <>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-sm font-semibold text-zinc-100">{s.name}</span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400 font-semibold">{s.view}</span>
+            {s.risk_level === 'unlimited' ? (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 ring-1 ring-inset ring-amber-500/30 font-bold">⚠ UNLIMITED RISK</span>
+            ) : (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 ring-1 ring-inset ring-emerald-500/25 font-semibold">defined risk</span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {s.legs.map((l, i) => (
+              <span key={i} className="inline-flex items-center gap-1">
+                {i > 0 && <span className="text-zinc-600">+</span>}
+                <span className={`px-1.5 py-0.5 rounded-md font-bold ring-1 ring-inset ${
+                  l.action === 'BUY'
+                    ? 'bg-emerald-500/10 text-emerald-400 ring-emerald-500/25'
+                    : 'bg-amber-500/10 text-amber-400 ring-amber-500/25'
+                }`}>
+                  {l.action} {fmtPrice(l.strike)} {l.option} <span className="font-normal opacity-80">@ {l.ltp != null ? l.ltp.toFixed(2) : '—'}</span>
+                </span>
+              </span>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
+            <p className="text-zinc-400">
+              <span className="text-zinc-600">{(s.net_points ?? 0) >= 0 ? 'Credit' : 'Debit'}:</span>{' '}
+              <span className="tabular-nums text-zinc-200">{Math.abs(s.net_points ?? 0).toFixed(2)} pts
+                {s.net_rupees != null && <span className="text-zinc-500"> (₹{Math.abs(s.net_rupees).toLocaleString('en-IN')}/lot)</span>}
+              </span>
+            </p>
+            <p className="text-zinc-400">
+              <span className="text-zinc-600">Max profit:</span>{' '}
+              <span className="tabular-nums text-emerald-400">{s.max_profit_points != null ? `${s.max_profit_points.toFixed(2)} pts` : 'unlimited'}</span>
+            </p>
+            <p className="text-zinc-400">
+              <span className="text-zinc-600">Max loss:</span>{' '}
+              <span className={`tabular-nums ${s.max_loss_points == null ? 'text-amber-400 font-bold' : 'text-red-400'}`}>
+                {s.max_loss_points != null ? `${s.max_loss_points.toFixed(2)} pts` : 'UNLIMITED'}
+              </span>
+            </p>
+            <p className="text-zinc-400">
+              <span className="text-zinc-600">Breakeven:</span>{' '}
+              <span className="tabular-nums text-zinc-200">
+                {s.breakevens ? s.breakevens.map(b => fmtPrice(b)).join(' / ') : s.breakeven != null ? fmtPrice(s.breakeven) : '—'}
+              </span>
+            </p>
+          </div>
+
+          <p className="text-[11px] text-zinc-500 leading-relaxed">{s.rationale}</p>
+          {row.lot_size != null && (
+            <p className="text-[10px] text-zinc-600">lot size {row.lot_size} · PCR {row.pcr_oi?.toFixed(2) ?? '—'} · max pain {row.max_pain != null ? fmtPrice(row.max_pain) : '—'}</p>
+          )}
+        </>
+      ) : (
+        <p className="text-xs text-zinc-500">{row.note ?? 'No setup'}</p>
+      )}
+    </div>
+  )
+}
+
+function StrategyFinder({ expiry }: { expiry: string }) {
+  const { data: status } = useQuery({ queryKey: ['fno-status'], queryFn: getFnoStatus, staleTime: 30_000 })
+  const [selected, setSelected] = useState<Set<string>>(new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY']))
+  const [risk, setRisk] = useState('balanced')
+
+  const findMut = useMutation({
+    mutationFn: () => findFnoStrategies([...selected], expiry || null, risk),
+  })
+
+  const toggle = (u: string) => setSelected(prev => {
+    const next = new Set(prev)
+    if (next.has(u)) next.delete(u)
+    else if (next.size < 6) next.add(u)
+    return next
+  })
+
+  const chip = (u: string) => (
+    <button key={u} onClick={() => toggle(u)}
+            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-all ${
+              selected.has(u)
+                ? 'bg-brand-500/10 text-brand-400 border-brand-500/30'
+                : 'bg-white/[0.03] text-zinc-500 border-white/[0.06] hover:text-zinc-300'
+            }`}>{u}</button>
+  )
+
+  return (
+    <div className="panel p-4 space-y-3">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h3 className="panel-title !mb-0">Strategy finder</h3>
+        <span className="text-[11px] text-zinc-600">scan chains → best-fit option strategy per underlying</span>
+        <div className="ml-auto flex items-center gap-2">
+          <select
+            className="bg-zinc-950 border border-white/[0.1] rounded-lg px-2 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-brand-500/60"
+            value={risk}
+            onChange={e => setRisk(e.target.value)}
+          >
+            <option value="conservative">Conservative</option>
+            <option value="balanced">Balanced</option>
+            <option value="aggressive">Aggressive</option>
+          </select>
+          <button
+            className="px-4 py-1.5 rounded-lg text-xs font-bold bg-brand-600 hover:bg-brand-500 text-white transition-colors disabled:opacity-50"
+            disabled={selected.size === 0 || findMut.isPending}
+            onClick={() => findMut.mutate()}
+          >
+            {findMut.isPending ? 'Scanning…' : 'Find strategies'}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1.5 flex-wrap">
+        {status?.index_underlyings.map(chip)}
+        <span className="text-zinc-700 px-1">|</span>
+        {status?.stock_underlyings.map(chip)}
+        <span className="text-[10px] text-zinc-600 ml-1">{selected.size}/6 selected</span>
+      </div>
+
+      {findMut.isPending && (
+        <div className="space-y-2">
+          <p className="text-[11px] text-zinc-500">Pulling live chains per underlying — a few seconds each…</p>
+          {[0, 1].map(i => <div key={i} className="h-20 bg-white/[0.04] rounded-xl animate-pulse" />)}
+        </div>
+      )}
+      {findMut.isError && (
+        <p className="text-xs text-red-400 bg-red-950/60 border border-red-900/50 rounded-lg px-3 py-2">{apiError(findMut.error)}</p>
+      )}
+      {findMut.data && (
+        <div className="space-y-2">
+          <p className="text-[11px] text-zinc-500">
+            <span className="text-zinc-300 font-semibold">{findMut.data.results.filter(r => r.strategy).length}</span> of {findMut.data.scanned} underlyings have a setup · sorted by conviction
+          </p>
+          {findMut.data.results.map(r => <StrategyCard key={r.underlying} row={r} />)}
+        </div>
+      )}
+      {!findMut.data && !findMut.isPending && !findMut.isError && (
+        <p className="text-xs text-zinc-600">
+          Reads PCR, max pain, OI buildup and support/resistance per underlying, then builds spreads/strangles at real strikes — Bull/Bear spreads for directional positioning, Short Strangle for ranges.
+        </p>
+      )}
+    </div>
+  )
+}
+
+
 // ── page ─────────────────────────────────────────────────────────────────────
 export function FnOPage() {
   const qc = useQueryClient()
@@ -597,6 +769,9 @@ export function FnOPage() {
               </div>
             </>
           )}
+
+          {/* cross-underlying strategy finder — works regardless of the viewed chain */}
+          <StrategyFinder expiry={expiry} />
         </>
       )}
     </div>

@@ -34,30 +34,39 @@ def _i(v) -> int | None:
 # ── Normalisation ─────────────────────────────────────────────────────────────
 
 def _side(entry: dict) -> dict | None:
-    inst = entry.get("instrument") or {}
+    """Real Neo payload: {inst, quote, oi}. Doc names kept as fallbacks."""
+    inst = entry.get("inst") or entry.get("instrument") or {}
     q = entry.get("quote") or {}
-    oi = entry.get("openInterest") or {}
+    oi = entry.get("oi") or entry.get("openInterest") or {}
+
     ltp = _f(q.get("ltp"))
-    prev = _f(q.get("prevClose") or q.get("close"))
-    if ltp is None and prev is None and _i(oi.get("current")) is None:
+    prev = _f(q.get("pc") or q.get("prevClose") or q.get("close"))
+    cur_oi = _i(oi.get("cur") or oi.get("current")) or 0
+    prev_oi = _i(oi.get("prev") or oi.get("previous")) or 0
+    # NOTE: oi.chg in the real payload is the PREMIUM change, not OI change —
+    # verified live (chg == ltp − pc). OI change is computed from cur − prev.
+    oi_change = cur_oi - prev_oi
+    if ltp is None and prev is None and not cur_oi:
         return None
+    mny = inst.get("moneyness")
     return {
         "symbol":     inst.get("symbol") or inst.get("neoSymbol") or "",
         "ltp":        ltp,
         "prev_close": prev,
-        "volume":     _i(q.get("volume")) or 0,
-        "oi":         _i(oi.get("current")) or 0,
-        "oi_change":  _i(oi.get("change")) or 0,
-        "moneyness":  inst.get("moneyness") or None,
+        "volume":     _i(q.get("vol") or q.get("volume")) or 0,
+        "oi":         cur_oi,
+        "oi_change":  oi_change,
+        "moneyness":  str(mny).upper() if mny else None,
     }
 
 
 def normalise_chain(raw: dict, underlying: str, expiry: str | None) -> dict:
-    """Kotak raw payload → {underlying, expiry, lot_size, spot_est, strikes[]}.
+    """Kotak raw payload → {underlying, expiry, lot_size, spot, spot_est, strikes[]}.
 
-    Strikes are merged CE+PE rows sorted ascending; sides with no data are None.
-    `spot_est` is the ATM strike when Neo tags one (exact spot needs the quotes
-    API / a full session), else None.
+    The REAL payload (verified live 2026-11) is flat: {common_data, call[],
+    put[], spot, future} — no `data` wrapper. `spot` carries the underlying's
+    exact LTP + prev close. Strikes merge CE+PE rows sorted ascending;
+    sides with no data are None. spot_est = the ATM-tagged strike.
     """
     data = (raw.get("data") if isinstance(raw.get("data"), dict) else raw) or {}
     common = data.get("common_data") or {}
@@ -65,8 +74,8 @@ def normalise_chain(raw: dict, underlying: str, expiry: str | None) -> dict:
     rows: dict[float, dict] = {}
 
     def put(e: dict, kind: str):
-        inst = e.get("instrument") or {}
-        k = _f(inst.get("strikePrice"))
+        inst = e.get("inst") or e.get("instrument") or {}
+        k = _f(inst.get("strkPrc") or inst.get("strikePrice"))
         if k is None:
             return
         row = rows.setdefault(k, {"strike": k, "ce": None, "pe": None})
@@ -89,11 +98,16 @@ def normalise_chain(raw: dict, underlying: str, expiry: str | None) -> dict:
         if spot_est is not None:
             break
 
+    spot_field = data.get("spot") or {}
+    spot = _f(spot_field.get("ltp")) if isinstance(spot_field, dict) else None
+
     return {
         "underlying": underlying,
-        "expiry": expiry or common.get("expiry") or common.get("expiryDate") or None,
+        "expiry": expiry or common.get("expiryDt") or common.get("expiry") or None,
         "source": "kotak",
-        "lot_size": _i(common.get("lotSize") or common.get("lot_size")),
+        "lot_size": _i(common.get("mktLot") or common.get("lotSize") or common.get("lot_size")),
+        "spot": spot,
+        "spot_prev_close": _f(spot_field.get("prevClose")) if isinstance(spot_field, dict) else None,
         "spot_est": spot_est,
         "strikes": strikes,
     }
@@ -178,7 +192,8 @@ def analyse(chain: dict) -> dict:
     pcr = round(total_pe_oi / total_ce_oi, 3) if total_ce_oi else None
 
     pain = max_pain(with_oi)
-    ref = chain.get("spot_est") or pain
+    # exact spot from Neo when present, else ATM strike estimate
+    ref = chain.get("spot") or chain.get("spot_est") or pain
     atm = chain.get("spot_est")
 
     # OI-concentration levels: top PE OI at/below ref = supports, top CE OI

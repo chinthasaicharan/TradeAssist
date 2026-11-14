@@ -59,7 +59,7 @@ def _snapshot_prompt(underlying: str, expiry: str, analysis: dict,
     compact = {
         "underlying": underlying,
         "expiry": expiry,
-        "reference_spot": chain.get("spot_est"),   # ATM strike when exact spot unavailable
+        "reference_spot": chain.get("spot") or chain.get("spot_est"),
         "lot_size": chain.get("lot_size"),
         "pcr_oi": analysis.get("pcr_oi"),
         "total_ce_oi": analysis.get("total_ce_oi"),
@@ -89,7 +89,7 @@ def _snapshot_prompt(underlying: str, expiry: str, analysis: dict,
                 "pe_oi_chg": pe.get("oi_change") if pe else None,
                 "pe_ltp": pe.get("ltp") if pe else None,
             })
-    rows.sort(key=lambda x: abs((x["strike"] or 0) - (chain.get("spot_est") or x["strike"] or 0)))
+    rows.sort(key=lambda x: abs((x["strike"] or 0) - ((chain.get("spot") or chain.get("spot_est")) or x["strike"] or 0)))
     compact["chain_top_oi_strikes"] = rows[:12]
 
     return (

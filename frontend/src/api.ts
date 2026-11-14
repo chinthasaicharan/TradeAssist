@@ -8,7 +8,7 @@ import type {
   PineStrategy, PineStrategyIn, StrategyEvalResult, StrategyScanResponse, SwingResponse,
   SmartMoneyScanResponse, StockSummaryResponse,
   TokenResponse, AuthUser, SectorInfo, SectorsOverview,
-  FnoStatus, FnoConfig, FnoAnalysisResponse, FnoSuggestion,
+  FnoStatus, FnoConfig, FnoAnalysisResponse, FnoSuggestion, FnoFinderResponse,
 } from './types'
 
 export const api = axios.create({
@@ -177,6 +177,11 @@ export const getFnoAnalysis = (underlying: string, expiry?: string) =>
 export const suggestFno = (underlying: string, expiry: string | null, risk_profile: string) =>
   api.post<FnoSuggestion>('/fno/suggest', {
     underlying, expiry, risk_profile,
+  }).then(r => r.data)
+
+export const findFnoStrategies = (underlyings: string[], expiry: string | null, risk_profile: string) =>
+  api.post<FnoFinderResponse>('/fno/find-strategy', {
+    underlyings, expiry, risk_profile,
   }).then(r => r.data)
 
 // ── Swing Trade Analyser ──────────────────────────────────────────────────────
