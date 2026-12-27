@@ -3,9 +3,10 @@
 GenAI trade suggestions (suggestions only — no order placement).
 
 Each user's Kotak consumer key is configured from the FnO page and stored
-per-account in the SQLite `user_settings` table (login required to save —
-the 'anon' bucket must never hold a secret). The key is returned only in
-masked form; saving replaces it; deleting clears it.
+per-account in the `user_settings` table (Postgres when configured, legacy
+SQLite otherwise), encrypted at rest with `secret_box` (login required to
+save — the 'anon' bucket must never hold a secret). The key is returned only
+in masked form; saving replaces it; deleting clears it.
 
 NOTE: no `from __future__ import annotations` here — string annotations
 break under slowapi's limiter wrapper (same gotcha as routers/auth.py).
@@ -22,7 +23,9 @@ import fno_ai
 import fno_analysis
 import fno_strategies
 import kotak_client
+import secret_box
 from database import get_conn
+from db_postgres import get_pg, postgres_enabled
 from ratelimit import limiter
 from routers.auth import get_optional_user
 
@@ -67,19 +70,43 @@ def _load_cfg(uid: str) -> dict:
     """user_settings row → {consumer_key, environment} (empty key when unset)."""
     if uid == ANON_USER:
         return {"consumer_key": "", "environment": "prod"}
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT kotak_consumer_key, kotak_environment FROM user_settings WHERE user_id=?",
-            (uid,),
-        ).fetchone()
+    if postgres_enabled():
+        with get_pg() as conn:
+            row = conn.execute(
+                "SELECT kotak_consumer_key, kotak_environment FROM user_settings WHERE user_id=%s",
+                (uid,),
+            ).fetchone()
+    else:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT kotak_consumer_key, kotak_environment FROM user_settings WHERE user_id=?",
+                (uid,),
+            ).fetchone()
+    stored = (row["kotak_consumer_key"] if row else "") or ""
     return {
-        "consumer_key": (row["kotak_consumer_key"] if row else "") or "",
+        "consumer_key": secret_box.decrypt(stored) if stored else "",
         "environment": (row["kotak_environment"] if row else "prod") or "prod",
     }
 
 
 def _save_cfg(uid: str, consumer_key: str, environment: str) -> None:
     now = datetime.now(timezone.utc).isoformat()
+    stored = secret_box.encrypt(consumer_key) if consumer_key else ""
+    if postgres_enabled():
+        with get_pg() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_settings (user_id, kotak_consumer_key, kotak_environment, updated_at)
+                VALUES (%s,%s,%s,%s)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    kotak_consumer_key=EXCLUDED.kotak_consumer_key,
+                    kotak_environment=EXCLUDED.kotak_environment,
+                    updated_at=EXCLUDED.updated_at
+                """,
+                (uid, stored, environment, now),
+            )
+            conn.commit()
+        return
     with get_conn() as conn:
         conn.execute(
             """
@@ -90,8 +117,33 @@ def _save_cfg(uid: str, consumer_key: str, environment: str) -> None:
                 kotak_environment=excluded.kotak_environment,
                 updated_at=excluded.updated_at
             """,
-            (uid, consumer_key, environment, now),
+            (uid, stored, environment, now),
         )
+        conn.commit()
+
+
+def _cfg_updated_at(uid: str) -> str | None:
+    if postgres_enabled():
+        with get_pg() as conn:
+            row = conn.execute(
+                "SELECT updated_at FROM user_settings WHERE user_id=%s", (uid,)
+            ).fetchone()
+    else:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT updated_at FROM user_settings WHERE user_id=?", (uid,)
+            ).fetchone()
+    return row["updated_at"] if row else None
+
+
+def _delete_cfg(uid: str) -> None:
+    if postgres_enabled():
+        with get_pg() as conn:
+            conn.execute("DELETE FROM user_settings WHERE user_id=%s", (uid,))
+            conn.commit()
+        return
+    with get_conn() as conn:
+        conn.execute("DELETE FROM user_settings WHERE user_id=?", (uid,))
         conn.commit()
 
 
@@ -162,16 +214,12 @@ async def fno_get_config(user: Annotated[Optional[dict], Depends(get_optional_us
         return {"logged_in": False, "has_key": False, "masked_key": None,
                 "environment": "prod", "updated_at": None}
     cfg = _load_cfg(_uid(user))
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT updated_at FROM user_settings WHERE user_id=?", (_uid(user),)
-        ).fetchone()
     return {
         "logged_in": True,
         "has_key": bool(cfg["consumer_key"]),
         "masked_key": _mask(cfg["consumer_key"]) if cfg["consumer_key"] else None,
         "environment": cfg["environment"],
-        "updated_at": row["updated_at"] if row else None,
+        "updated_at": _cfg_updated_at(_uid(user)),
     }
 
 
@@ -183,7 +231,10 @@ async def fno_save_config(body: ConfigIn, request: Request,
         raise HTTPException(401, "Login required — your Kotak key is stored per account")
     env = body.environment if body.environment in ("prod", "uat") else "prod"
     uid = _uid(user)
-    _save_cfg(uid, body.consumer_key.strip(), env)
+    try:
+        _save_cfg(uid, body.consumer_key.strip(), env)
+    except secret_box.EncryptionKeyUnavailable as e:
+        raise HTTPException(503, str(e))
     kotak_client.drop_cached_client(uid)
     # Chain/suggest caches for THIS user may hold data fetched with an old key
     # — drop only this user's entries, not every cached response in the app.
@@ -199,9 +250,7 @@ async def fno_delete_config(user: Annotated[Optional[dict], Depends(get_optional
     uid = _uid(user)
     kotak_client.disconnect(uid)
     kotak_client.drop_cached_client(uid)
-    with get_conn() as conn:
-        conn.execute("DELETE FROM user_settings WHERE user_id=?", (uid,))
-        conn.commit()
+    _delete_cfg(uid)
     for prefix in (f"fno-chain:{uid}:", f"fno-expiries:{uid}:", f"fno-suggest:{uid}:"):
         cache.clear_prefix(prefix)
     return {"saved": False}

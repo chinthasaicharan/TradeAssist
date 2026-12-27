@@ -110,3 +110,31 @@ def init_db() -> None:
         """)
 
         conn.commit()
+
+        # Encrypt any legacy plaintext broker keys stored by older builds.
+        try:
+            import secret_box
+            rows = conn.execute(
+                "SELECT user_id, kotak_consumer_key FROM user_settings"
+            ).fetchall()
+            plain = [r for r in rows if (r["kotak_consumer_key"] or "")
+                     and not secret_box.is_encrypted(r["kotak_consumer_key"])]
+            if plain:
+                if secret_box.has_stable_key():
+                    for r in plain:
+                        conn.execute(
+                            "UPDATE user_settings SET kotak_consumer_key=? WHERE user_id=?",
+                            (secret_box.encrypt(r["kotak_consumer_key"]), r["user_id"]),
+                        )
+                    conn.commit()
+                else:
+                    import logging
+                    logging.getLogger("database").warning(
+                        "Legacy user_settings keys remain plaintext — set "
+                        "SETTINGS_ENCRYPTION_KEY or JWT_SECRET to encrypt them"
+                    )
+        except Exception as e:
+            import logging
+            logging.getLogger("database").warning(
+                "user_settings encryption migration skipped: %s", e
+            )

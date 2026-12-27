@@ -660,9 +660,7 @@ export interface AuthUser {
   created_at: string
 }
 
-export interface TokenResponse {
-  access_token: string
-  token_type:   string
-  expires_in:   number
-  user:         AuthUser
+export interface AuthResponse {
+  expires_in: number
+  user: AuthUser
 }

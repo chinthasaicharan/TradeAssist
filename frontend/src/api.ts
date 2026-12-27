@@ -7,12 +7,14 @@ import type {
   HoldingsResponse, BTSTResponse, ChatRequest, ChatResponse,
   PineStrategy, PineStrategyIn, StrategyEvalResult, StrategyScanResponse, SwingResponse,
   SmartMoneyScanResponse, StockSummaryResponse,
-  TokenResponse, AuthUser, SectorInfo, SectorsOverview,
+  AuthResponse, AuthUser, SectorInfo, SectorsOverview,
   FnoStatus, FnoConfig, FnoAnalysisResponse, FnoSuggestion, FnoFinderResponse,
 } from './types'
 
 export const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL ? `${import.meta.env.VITE_API_URL}/api` : '/api',
+  // Session lives in an httpOnly cookie — required for cross-origin (Vercel → Render)
+  withCredentials: true,
 })
 
 // Ping backend on load to wake it up (Render free tier cold start)
@@ -21,30 +23,17 @@ if (import.meta.env.VITE_API_URL) {
 }
 
 // ── Auth plumbing ─────────────────────────────────────────────────────────────
+// Session JWT is set by the backend in an httpOnly cookie, so JS/XSS cannot
+// read it. Remove any token persisted by older builds from localStorage.
+try { localStorage.removeItem('ta_token') } catch { /* private mode / storage disabled */ }
 
-const TOKEN_KEY = 'ta_token'
-
-export const getToken = () => localStorage.getItem(TOKEN_KEY)
-export const setToken = (t: string | null) => {
-  if (t) localStorage.setItem(TOKEN_KEY, t)
-  else localStorage.removeItem(TOKEN_KEY)
-}
-
-// Attach the JWT to every request
-api.interceptors.request.use(cfg => {
-  const t = getToken()
-  if (t) cfg.headers.Authorization = `Bearer ${t}`
-  return cfg
-})
-
-// A 401 from a protected endpoint means the token expired/was rejected —
-// self-clear the session. Auth endpoints themselves never trigger this.
+// A 401 from a protected endpoint means the session expired/was rejected —
+// drop the cached per-user data. Auth endpoints themselves never trigger this.
 api.interceptors.response.use(
   r => r,
   err => {
     const url: string = err.config?.url ?? ''
     if (err.response?.status === 401 && !url.startsWith('/auth/')) {
-      setToken(null)
       window.dispatchEvent(new Event('ta-unauthorized'))
     }
     return Promise.reject(err)
@@ -52,10 +41,13 @@ api.interceptors.response.use(
 )
 
 export const registerAuth = (email: string, username: string, password: string) =>
-  api.post<TokenResponse>('/auth/register', { email, username, password }).then(r => r.data)
+  api.post<AuthResponse>('/auth/register', { email, username, password }).then(r => r.data)
 
 export const loginAuth = (login: string, password: string) =>
-  api.post<TokenResponse>('/auth/login', { login, password }).then(r => r.data)
+  api.post<AuthResponse>('/auth/login', { login, password }).then(r => r.data)
+
+export const logoutAuth = () =>
+  api.post('/auth/logout').then(r => r.data)
 
 export const getMe = () =>
   api.get<AuthUser>('/auth/me').then(r => r.data)

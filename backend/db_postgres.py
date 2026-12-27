@@ -1,8 +1,8 @@
 """
-Postgres (Neon) layer — ALL app data lives here: users (auth), pinned trades
-and Pine strategies. Previously user content lived in SQLite (database.py);
-a one-time guarded import copies any existing SQLite rows into Postgres on
-first boot after this change.
+Postgres (Neon) layer — ALL app data lives here: users (auth), pinned trades,
+Pine strategies and per-user settings (Kotak keys, encrypted). Previously
+user content lived in SQLite (database.py); a one-time guarded import copies
+any existing SQLite rows into Postgres on first boot after this change.
 
 Enabled only when DATABASE_URL is set. Endpoints degrade to 503 without
 it, so the app still runs locally with zero setup.
@@ -90,8 +90,17 @@ def init_postgres() -> bool:
                 updated_at   TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id            TEXT PRIMARY KEY,
+                kotak_consumer_key TEXT NOT NULL DEFAULT '', -- encrypted (secret_box)
+                kotak_environment  TEXT NOT NULL DEFAULT 'prod',
+                updated_at         TEXT NOT NULL
+            )
+        """)
         conn.commit()
     _import_sqlite_if_needed()
+    _import_sqlite_settings_if_needed()
     _ensured = True
     log.info("Postgres tables ready")
     return True
@@ -172,3 +181,69 @@ def _import_sqlite_if_needed() -> None:
         )
         pg.commit()
         log.info("SQLite → Postgres import done: %s", imported)
+
+
+def _import_sqlite_settings_if_needed() -> None:
+    """One-time copy of per-user settings (Kotak key) from SQLite, encrypted."""
+    try:
+        import secret_box
+        from database import get_conn   # local import: legacy source only
+    except Exception:
+        return
+
+    done_at = datetime.now(timezone.utc).isoformat()
+    with get_pg() as pg:
+        pg.execute("""
+            CREATE TABLE IF NOT EXISTS pg_migration_meta (
+                key     TEXT PRIMARY KEY,
+                done_at TEXT NOT NULL
+            )
+        """)
+        pg.commit()
+        if pg.execute(
+            "SELECT 1 FROM pg_migration_meta WHERE key = %s", ("sqlite_settings_import_v1",)
+        ).fetchone():
+            return
+
+        count = 0
+        try:
+            sqlite_conn = get_conn()
+            rows = sqlite_conn.execute(
+                "SELECT user_id, kotak_consumer_key, kotak_environment, updated_at FROM user_settings"
+            ).fetchall()
+        except Exception as e:
+            log.warning("SQLite user_settings unavailable for import (%s) — skipping", e)
+            rows = []
+
+        has_plain_secret = any(
+            (dict(r).get("kotak_consumer_key") or "") for r in rows
+        )
+        if has_plain_secret and not secret_box.has_stable_key():
+            # Do not encrypt with an ephemeral key; retry once configured.
+            log.warning(
+                "SQLite user_settings import deferred — set SETTINGS_ENCRYPTION_KEY or JWT_SECRET"
+            )
+            return
+
+        for r in rows:
+            row = dict(r)
+            uid = row.get("user_id") or ""
+            if not uid or uid == "anon":
+                continue
+            raw_key = row.get("kotak_consumer_key") or ""
+            enc_key = secret_box.encrypt(secret_box.decrypt(raw_key)) if raw_key else ""
+            pg.execute("""
+                INSERT INTO user_settings
+                    (user_id, kotak_consumer_key, kotak_environment, updated_at)
+                VALUES (%s,%s,%s,%s)
+                ON CONFLICT (user_id) DO NOTHING
+            """, (uid, enc_key, row.get("kotak_environment") or "prod",
+                  row.get("updated_at") or done_at))
+            count += 1
+
+        pg.execute(
+            "INSERT INTO pg_migration_meta (key, done_at) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            ("sqlite_settings_import_v1", done_at),
+        )
+        pg.commit()
+        log.info("SQLite user_settings → Postgres import done: %d rows", count)
