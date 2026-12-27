@@ -256,7 +256,7 @@ def _get_sem() -> asyncio.Semaphore:
 async def fetch_info(symbol: str) -> dict:
     symbol = resolve_ticker(symbol)
     async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             None, _fetch_info_sync, symbol
         )
 
@@ -264,7 +264,7 @@ async def fetch_info(symbol: str) -> dict:
 async def fetch_history(symbol: str, period: str = "1y", interval: str = "1d") -> pd.DataFrame:
     symbol = resolve_ticker(symbol)
     async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             None, lambda: _fetch_history_sync(symbol, period, interval)
         )
 
@@ -272,7 +272,7 @@ async def fetch_history(symbol: str, period: str = "1y", interval: str = "1d") -
 async def fetch_financials(symbol: str) -> tuple[Any, Any]:
     symbol = resolve_ticker(symbol)
     async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             None, _fetch_financials_sync, symbol
         )
 
@@ -280,7 +280,7 @@ async def fetch_financials(symbol: str) -> tuple[Any, Any]:
 async def fetch_news(symbol: str) -> list:
     symbol = resolve_ticker(symbol)
     async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             None, _fetch_news_sync, symbol
         )
 
@@ -288,7 +288,7 @@ async def fetch_news(symbol: str) -> list:
 async def fetch_holdings(symbol: str) -> dict:
     symbol = resolve_ticker(symbol)
     async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             None, _fetch_holdings_sync, symbol
         )
 
@@ -324,6 +324,6 @@ async def fetch_cashflow_statements(symbol: str) -> tuple:
     """Returns (cf_annual, cf_quarterly, income_annual, income_quarterly)."""
     symbol = resolve_ticker(symbol)
     async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             None, _fetch_cashflow_sync, symbol
         )

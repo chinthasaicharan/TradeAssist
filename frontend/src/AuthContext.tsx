@@ -1,6 +1,7 @@
 import {
   createContext, useCallback, useContext, useEffect, useState, type ReactNode,
 } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { getMe, getToken, loginAuth, registerAuth, setToken } from './api'
 import type { AuthUser } from './types'
 
@@ -16,6 +17,7 @@ interface AuthCtx {
 const Ctx = createContext<AuthCtx | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const qc = useQueryClient()
   const [user, setUser] = useState<AuthUser | null>(null)
   const [initialLoading, setInitialLoading] = useState<boolean>(() => !!getToken())
 
@@ -28,29 +30,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .finally(() => setInitialLoading(false))
   }, [])
 
-  // Any 401 on a protected endpoint → token rejected → drop the session
+  // Any 401 on a protected endpoint → token rejected → drop the session and
+  // purge cached per-user data so the next account never sees stale rows.
   useEffect(() => {
-    const onUnauthorized = () => setUser(null)
+    const onUnauthorized = () => { setUser(null); qc.clear() }
     window.addEventListener('ta-unauthorized', onUnauthorized)
     return () => window.removeEventListener('ta-unauthorized', onUnauthorized)
-  }, [])
+  }, [qc])
 
   const login = useCallback(async (l: string, password: string) => {
     const res = await loginAuth(l, password)
+    qc.clear()   // drop anything cached for a previous account
     setToken(res.access_token)
     setUser(res.user)
-  }, [])
+  }, [qc])
 
   const register = useCallback(async (email: string, username: string, password: string) => {
     const res = await registerAuth(email, username, password)
+    qc.clear()
     setToken(res.access_token)
     setUser(res.user)
-  }, [])
+  }, [qc])
 
   const logout = useCallback(() => {
     setToken(null)
     setUser(null)
-  }, [])
+    qc.clear()   // per-user queries (trades/strategies/FnO) must not leak across accounts
+  }, [qc])
 
   return (
     <Ctx.Provider value={{ user, initialLoading, login, register, logout }}>

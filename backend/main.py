@@ -66,11 +66,13 @@ allowed_origins = [
     frontend_origin,
 ]
 
-# Also allow all vercel.app subdomains (covers preview deploys)
+# Vercel preview deployments are only trusted when explicitly opted in;
+# production should pin its exact origin via FRONTEND_ORIGIN.
+allow_vercel_previews = os.getenv("ALLOW_VERCEL_PREVIEWS", "").strip().lower() in ("1", "true", "yes")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=r"https://[a-z0-9-]+\.vercel\.app" if allow_vercel_previews else None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -185,7 +185,10 @@ async def fno_save_config(body: ConfigIn, request: Request,
     uid = _uid(user)
     _save_cfg(uid, body.consumer_key.strip(), env)
     kotak_client.drop_cached_client(uid)
-    cache.clear()   # chain/suggest caches may hold data fetched with an old key
+    # Chain/suggest caches for THIS user may hold data fetched with an old key
+    # — drop only this user's entries, not every cached response in the app.
+    for prefix in (f"fno-chain:{uid}:", f"fno-expiries:{uid}:", f"fno-suggest:{uid}:"):
+        cache.clear_prefix(prefix)
     return {"saved": True, "masked_key": _mask(body.consumer_key.strip()), "environment": env}
 
 
@@ -199,7 +202,8 @@ async def fno_delete_config(user: Annotated[Optional[dict], Depends(get_optional
     with get_conn() as conn:
         conn.execute("DELETE FROM user_settings WHERE user_id=?", (uid,))
         conn.commit()
-    cache.clear()
+    for prefix in (f"fno-chain:{uid}:", f"fno-expiries:{uid}:", f"fno-suggest:{uid}:"):
+        cache.clear_prefix(prefix)
     return {"saved": False}
 
 

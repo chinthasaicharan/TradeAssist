@@ -119,7 +119,10 @@ async def _get_technicals(ticker: str) -> dict:
 def _safe_pct_ctx(val) -> float | None:
     """Convert 0.1234 -> 12.34 or '12.34%' -> 12.34, clamp 0-100."""
     try:
+        import math
         v = float(str(val).replace("%", "").strip())
+        if not math.isfinite(v):
+            return None
         v = v * 100 if v <= 1.0 else v
         return round(max(0.0, min(100.0, v)), 2)
     except Exception:
@@ -210,6 +213,8 @@ async def _get_holdings_context(ticker: str) -> dict:
 def format_prompt_context(
     ticker: str, info: dict, headlines: list[str], tech: dict, holdings: dict
 ) -> str:
+    if not isinstance(info, dict):
+        info = {}
     parts = [
         f"Stock: {ticker}",
         f"Company: {info.get('longName', ticker)}",
@@ -559,9 +564,9 @@ async def generate_insights(ticker: str, request: Request):
             hist = await yfc.fetch_history(ticker, period="5d", interval="1d")
             if hist is None or hist.empty:
                 raise HTTPException(status_code=404, detail=f"Ticker {ticker} not found")
-            if not isinstance(info, Exception):
+            if isinstance(info, Exception) or not info:
                 info = await yfc.fetch_info(ticker) or {}
-            if not info:
+            if not isinstance(info, dict) or not info:
                 raise HTTPException(
                     status_code=503,
                     detail=f"Quote data for {ticker} is unavailable right now — please retry in a moment",
@@ -606,9 +611,12 @@ async def generate_insights(ticker: str, request: Request):
         except Exception as e:
             print(f"[insights] OpenAI error: {e}")
 
-    if insights is None:
+    used_fallback = insights is None
+    if used_fallback:
         insights = generate_fallback_swot(ticker, info, tech, holdings)
 
     result = InsightsResponse(ticker=ticker, insights=insights)
-    cache.set(f"insights:{ticker}", result, ttl=3600)
+    # A transient AI outage shouldn't lock the deterministic fallback in for an
+    # hour — retry providers again sooner.
+    cache.set(f"insights:{ticker}", result, ttl=300 if used_fallback else 3600)
     return result

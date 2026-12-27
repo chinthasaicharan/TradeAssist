@@ -1,4 +1,5 @@
 import re
+import math
 import asyncio
 import logging
 from datetime import datetime, timezone as _tz
@@ -379,7 +380,7 @@ async def get_technical(ticker: str):
         out: list[float | None] = [None]
         atr_val = sum(trs[:period]) / period if len(trs) >= period else None
         out += [None] * (period - 1)
-        if atr_val:
+        if atr_val is not None:
             out.append(round(atr_val, 2))
             for tr in trs[period:]:
                 atr_val = (atr_val * (period-1) + tr) / period
@@ -768,7 +769,10 @@ async def get_screener(ticker: str):
         raise HTTPException(status_code=404, detail=f"Ticker {ticker} not found")
 
     sector = info.get("sector") or "Technology"
-    all_peers = [p for p in SECTOR_PEERS.get(sector, SECTOR_PEERS["Technology"]) if p != ticker]
+    def _base(sym: str) -> str:
+        return sym.upper().replace(".NS", "").replace(".BO", "")
+    all_peers = [p for p in SECTOR_PEERS.get(sector, SECTOR_PEERS["Technology"])
+                 if _base(p) != _base(ticker)]
     # Limit to 5 peers to keep requests manageable
     peers = all_peers[:5]
 
@@ -1140,11 +1144,15 @@ def _detect_patterns(closes: list[float], volumes: list[float]) -> list[ChartPat
     if len(volumes) >= 20:
         avg_vol  = sum(volumes[-20:]) / 20
         last_vol = volumes[-1]
-        vol_spike = last_vol > avg_vol * 2.0
+        vol_spike = avg_vol > 0 and last_vol > avg_vol * 2.0
+        vol_desc = (
+            f"Today's volume is {last_vol/avg_vol:.1f}x the 20-day average — high conviction move."
+            if avg_vol > 0 else "Volume data unavailable for a 20-day comparison."
+        )
         patterns.append(ChartPattern(
             name="Volume Climax",
             detected=vol_spike,
-            description=f"Today's volume is {last_vol/avg_vol:.1f}x the 20-day average — high conviction move.",
+            description=vol_desc,
             implication="neutral",
         ))
 
@@ -1371,10 +1379,20 @@ def _safe_pct(val) -> float | None:
     """Convert 0.1234 → 12.34 or '12.34%' → 12.34, clamp 0-100."""
     try:
         v = float(str(val).replace("%", "").strip())
+        if not math.isfinite(v):
+            return None
         v = v * 100 if v <= 1.0 else v
         return round(max(0.0, min(100.0, v)), 2)
     except Exception:
         return None
+
+
+def _major_val(key: str, raw) -> float | None:
+    """Count rows (e.g. institutionsCount) are raw integers, not percentages."""
+    if "count" in key.lower():
+        v = safe_float(raw)
+        return round(v, 2) if v is not None else None
+    return _safe_pct(raw)
 
 
 def _parse_major_holders(df) -> dict:
@@ -1386,12 +1404,13 @@ def _parse_major_holders(df) -> dict:
         # yfinance 1.4.x: index is the key name, single 'Value' column
         if "Value" in df.columns:
             for key, row in df.iterrows():
-                result[str(key)] = _safe_pct(row["Value"])
+                result[str(key)] = _major_val(str(key), row["Value"])
         else:
             # Older format: two columns [value, label]
             for _, row in df.iterrows():
                 if len(row) >= 2:
-                    result[str(row.iloc[1]).lower()] = _safe_pct(row.iloc[0])
+                    label = str(row.iloc[1]).lower()
+                    result[label] = _major_val(label, row.iloc[0])
     except Exception:
         pass
     return result
@@ -1455,22 +1474,29 @@ async def get_holdings(ticker: str):
         pct_retail = round(max(0.0, 100.0 - pct_inst - pct_insider), 2)
 
     # ── Parse holder lists (best-effort; often empty for NSE) ─────────────
+    def _first(row, *keys):
+        """First non-None value (so 0.0 isn't skipped as falsy)."""
+        for k in keys:
+            v = row.get(k)
+            if v is not None:
+                return v
+        return None
+
     def _parse_df(df, n: int = 8) -> list[HolderEntry]:
         if df is None or df.empty:
             return []
         entries = []
         for _, row in df.head(n).iterrows():
-            name = str(row.get("Holder") or row.get("Name") or "Unknown")
+            name = str(_first(row, "Holder", "Name") or "Unknown")
             if name in ("Unknown", "nan", ""):
                 continue
-            pct_raw = (row.get("% Out") or row.get("pctHeld") or
-                       row.get("percentHeld") or row.get("Pct Held"))
+            pct_raw = _first(row, "% Out", "pctHeld", "percentHeld", "Pct Held")
             pct     = _safe_pct(pct_raw)
             entries.append(HolderEntry(
                 name=name,
                 pct_held=pct,
-                shares=safe_int(row.get("Shares") or row.get("shares")),
-                value=safe_float(row.get("Value") or row.get("value")),
+                shares=safe_int(_first(row, "Shares", "shares")),
+                value=safe_float(_first(row, "Value", "value")),
             ))
         return entries
 
@@ -1591,7 +1617,9 @@ async def get_btst(ticker: str):
     if hist_60 is None or hist_60.empty:
         raise HTTPException(status_code=404, detail=f"No price data for {ticker}")
     hist_60 = clean_hist(hist_60)
-    if not hist_5d.empty:
+    if hist_60.empty:
+        raise HTTPException(status_code=404, detail=f"No valid price data for {ticker}")
+    if hist_5d is not None and not hist_5d.empty:
         hist_5d = clean_hist(hist_5d)
 
     # ── Daily series ───────────────────────────────────────────────────────
@@ -1626,7 +1654,7 @@ async def get_btst(ticker: str):
 
     # ── 5-day history for chart ────────────────────────────────────────────
     price_history_5d = []
-    if not hist_5d.empty:
+    if hist_5d is not None and not hist_5d.empty:
         for idx, row in hist_5d.iterrows():
             price_history_5d.append({
                 "date":   str(idx),
@@ -2366,7 +2394,7 @@ def _compute_macd_series(closes: list[float]):
 @router.get("/api/chart/{ticker}")
 async def get_chart_data(
     ticker: str,
-    interval: str = Query("1d", regex="^(1d|1wk|1mo|5m|15m|30m)$"),
+    interval: str = Query("1d", pattern="^(1d|1wk|1mo|5m|15m|30m)$"),
 ):
     ticker = validate_ticker(ticker)
     cache_key = f"chart:{ticker}:{interval}"
@@ -2651,7 +2679,7 @@ async def _orb_check_single(ticker: str, interval: str) -> dict | None:
 
 @router.get("/api/orb-scanner")
 async def get_orb_scanner(
-    interval: str = Query("15m", regex="^(5m|15m|30m)$"),
+    interval: str = Query("15m", pattern="^(5m|15m|30m)$"),
     tickers: str = Query("", description="Comma-separated list; leave empty for default Nifty 50 watchlist"),
 ):
     cache_key = f"orb-scanner:{interval}:{tickers}"

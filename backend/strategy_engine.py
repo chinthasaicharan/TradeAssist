@@ -56,6 +56,8 @@ def validate_condition(c: dict) -> str | None:
         return f"Unknown indicator: {ind}"
     kind = INDICATORS[ind]["kind"]
     if kind == "numeric":
+        if ind not in _PINE_SERIES:
+            return f"Unknown numeric indicator: {ind}"
         if op not in NUMERIC_OPS:
             return f"Operator {op} not allowed for {ind}"
         if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
@@ -146,21 +148,55 @@ def compute_context(hist) -> dict:
         "atr_pct": atr_pct,
     }
 
-    # Series needed for cross_above / cross_below checks
+    # Series needed for cross_above / cross_below checks — every numeric
+    # indicator needs one so a cross rule never silently evaluates to False.
     vs_series = lambda ma_s: [                                              # noqa: E731
         round((c / m - 1) * 100, 2) if (c is not None and m is not None) else None
         for c, m in zip(closes, ma_s)
     ]
+
+    vol_ratio_series: list[float | None] = []
+    for i in range(n):
+        win = volumes[max(0, i - 19): i + 1]
+        avg = sum(win) / len(win) if win else 0.0
+        vol_ratio_series.append(round(volumes[i] / avg, 4) if avg > 0 else None)
+
+    momentum_series: list[float | None] = []
+    for i in range(n):
+        base_i = closes[i - 251] if i >= 251 else closes[0]
+        momentum_series.append(round((closes[i] - base_i) / base_i * 100, 2) if base_i else None)
+
+    range_pos_series: list[float | None] = []
+    for i in range(n):
+        w0 = max(0, i - 251)
+        lo_i, hi_i = min(lows[w0:i + 1]), max(highs[w0:i + 1])
+        range_pos_series.append(
+            round((closes[i] - lo_i) / (hi_i - lo_i) * 100, 2) if hi_i > lo_i else 50.0
+        )
+
+    trs: list[float] = [0.0]
+    for i in range(1, n):
+        trs.append(max(highs[i] - lows[i],
+                       abs(highs[i] - closes[i - 1]),
+                       abs(lows[i] - closes[i - 1])))
+    atr_pct_series: list[float | None] = []
+    for i in range(n):
+        if i < 13 or not closes[i]:
+            atr_pct_series.append(None)
+        else:
+            atr_i = sum(trs[i - 13: i + 1]) / 14
+            atr_pct_series.append(round(atr_i / closes[i] * 100, 2))
+
     series = {
         "price": closes,
         "rsi": rsi_s,
         "price_vs_ma20": vs_series(ma20_s),
         "price_vs_ma50": vs_series(ma50_s),
         "price_vs_ma200": vs_series(ma200_s),
-        "volume_ratio": None,      # crosses not supported (noisy) — gt/lt only
-        "momentum_52w": None,
-        "range_position": None,
-        "atr_pct": None,
+        "volume_ratio": vol_ratio_series,
+        "momentum_52w": momentum_series,
+        "range_position": range_pos_series,
+        "atr_pct": atr_pct_series,
     }
 
     return {"values": values, "series": series}
@@ -239,24 +275,31 @@ def _rule_text(rule: dict) -> str:
     return f"{meta['label']} {OP_LABEL[op]} {_fmt(val)}"
 
 
+_PINE_CMP = {"gt": ">", "lt": "<", "gte": ">=", "lte": "<=", "eq": "=="}
+
+# Pine expression for each numeric indicator's value (same units as backend)
+_PINE_SERIES = {
+    "price":           "close",
+    "rsi":             "rsiVal",
+    "price_vs_ma20":   "(close / ma20 - 1) * 100",
+    "price_vs_ma50":   "(close / ma50 - 1) * 100",
+    "price_vs_ma200":  "(close / ma200 - 1) * 100",
+    "volume_ratio":    "(volume / volAvg)",
+    "momentum_52w":    "(close[251] > 0 ? (close / close[251] - 1) * 100 : 0)",
+    "range_position":  "(close - lo252) / math.max(hi252 - lo252, 0.0001) * 100",
+    "atr_pct":         "atrVal / close * 100",
+}
+
+
 def _pine_expr(rule: dict) -> str:
     ind, op, val = rule["indicator"], rule["operator"], rule["value"]
-    if ind == "price":
+    if ind in _PINE_SERIES:
+        expr = _PINE_SERIES[ind]
         if op == "cross_above":
-            return f"ta.crossover(close, {val})"
+            return f"ta.crossover({expr}, {_fmt(val)})"
         if op == "cross_below":
-            return f"ta.crossunder(close, {val})"
-        return f"close {OP_LABEL[op]} {val}"
-    if ind == "rsi":
-        return f"rsiVal {OP_LABEL[op]} {val}"
-    if ind.startswith("price_vs_ma"):
-        ma = {"price_vs_ma20": "ma20", "price_vs_ma50": "ma50",
-              "price_vs_ma200": "ma200"}[ind]
-        if op == "cross_above":
-            return f"ta.crossover(close, {ma})"
-        if op == "cross_below":
-            return f"ta.crossunder(close, {ma})"
-        return f"(close / {ma} - 1) * 100 {OP_LABEL[op]} {val}"
+            return f"ta.crossunder({expr}, {_fmt(val)})"
+        return f"{expr} {_PINE_CMP.get(op, '==')} {_fmt(val)}"
     if ind == "golden_cross":
         return f"ma50 > ma200" if val == "golden" else f"ma50 < ma200"
     if ind == "macd_state":
@@ -270,14 +313,6 @@ def _pine_expr(rule: dict) -> str:
                 "nz(ta.barssince(ta.crossunder(macdLine, sigLine)), 9999) > 5")
     if ind == "supertrend":
         return "stBull" if val == "bullish" else "not stBull"
-    if ind == "volume_ratio":
-        return f"volume > volAvg * {val}"
-    if ind == "momentum_52w":
-        return f"(close[252] > 0 ? (close / close[252] - 1) * 100 : 0) {OP_LABEL[op]} {val}"
-    if ind == "range_position":
-        return f"(close - lo252) / math.max(hi252 - lo252, 0.0001) * 100 {OP_LABEL[op]} {val}"
-    if ind == "atr_pct":
-        return f"atrVal / close * 100 {OP_LABEL[op]} {val}"
     return "false"
 
 

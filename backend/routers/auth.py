@@ -28,7 +28,17 @@ bearer_opt = HTTPBearer(auto_error=False)  # for optional-auth endpoints
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-SECRET_KEY  = os.getenv("JWT_SECRET", "change-me-in-production-use-a-long-random-string")
+SECRET_KEY  = os.getenv("JWT_SECRET", "").strip()
+if not SECRET_KEY:
+    # Never sign tokens with a hardcoded, publicly-known fallback secret.
+    # Generate an ephemeral key instead: sessions simply won't survive restarts.
+    import logging as _logging
+    import secrets as _secrets
+    SECRET_KEY = _secrets.token_urlsafe(48)
+    _logging.getLogger(__name__).warning(
+        "JWT_SECRET is not set — using an ephemeral random secret; "
+        "existing tokens will be invalidated on every restart."
+    )
 ALGORITHM   = "HS256"
 TOKEN_DAYS  = 3
 
@@ -104,16 +114,20 @@ def _decode_token(token: str) -> str:
     """Returns user_id or raises HTTPException 401."""
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: str = payload.get("sub")
-        if not user_id:
-            raise ValueError
-        return user_id
     except JWTError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token invalid or expired",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    user_id = payload.get("sub")
+    if not user_id or not isinstance(user_id, str):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token missing subject",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user_id
 
 
 def _require_pg() -> None:
