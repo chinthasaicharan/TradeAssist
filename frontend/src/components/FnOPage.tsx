@@ -601,7 +601,11 @@ export function FnOPage() {
           )}
           {status?.connected && (
             <button
-              onClick={() => { disconnectFno().then(() => qc.invalidateQueries({ queryKey: ['fno-status'] })) }}
+              onClick={() => {
+                disconnectFno()
+                  .then(() => qc.invalidateQueries({ queryKey: ['fno-status'] }))
+                  .catch((e) => { console.error(e); qc.invalidateQueries({ queryKey: ['fno-status'] }) })
+              }}
               className="text-[11px] text-zinc-500 hover:text-zinc-300 px-2 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
               Disconnect
             </button>

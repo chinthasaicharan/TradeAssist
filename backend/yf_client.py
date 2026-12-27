@@ -3,10 +3,11 @@ yf_client.py — rate-limit-safe yfinance wrapper for TradeAssist
 
 Strategy:
   1. curl_cffi Chrome session  → passes Yahoo TLS fingerprint check
-  2. asyncio.Semaphore(3)      → allow 3 concurrent Yahoo calls
-  3. Adaptive throttle         → 1s between calls, backs off on 429
+  2. asyncio.Semaphore(5)      → cap concurrent Yahoo calls
+  3. Adaptive throttle         → 0.4s between calls, back off on 429
   4. Symbol fallback           → .NS → .BO → bare → fail
-  5. In-memory result cache    → avoids repeat fetches for hot symbols
+  5. Async retry loops         → 429 cooldowns sleep outside the semaphore,
+                                 so a cooling request never blocks other slots
   6. Jitter on retry           → prevents thundering-herd on server restart
 """
 import asyncio
@@ -113,135 +114,63 @@ def _ticker(symbol: str):
     return yf.Ticker(symbol)
 
 
-# ── Sync fetch primitives ──────────────────────────────────────────────────
+# ── Single-attempt fetch primitives (run in a worker thread) ───────────────
+# Each returns the payload, or None for an empty/stub response. Exceptions
+# propagate to the async retry loop, which decides whether to retry.
 
-def _fetch_info_sync(symbol: str) -> dict:
-    global _backoff_until
-    for sym in _fallback_symbols(symbol):
-        for attempt in range(MAX_RETRIES + 1):
-            _throttle()
-            try:
-                info = _ticker(sym).info or {}
-                if info and len(info) > 5 and (
-                    info.get("regularMarketPrice") or info.get("currentPrice") or
-                    info.get("longName") or info.get("shortName")
-                ):
-                    # Tag which symbol actually worked
-                    info["_resolved_symbol"] = sym
-                    return info
-                # Stub / empty — not a 429
-                log.warning(f"[yfc] empty info for {sym}")
-                break   # try next fallback symbol
-            except Exception as exc:
-                if _is_429(exc):
-                    delay = BASE_DELAY * (2 ** attempt) + random.uniform(1, 3)
-                    _backoff_until = time.monotonic() + delay
-                    log.warning(f"[yfc] 429 info/{sym}, cooling {delay:.0f}s")
-                    time.sleep(delay)
-                elif _is_not_found(exc):
-                    log.warning(f"[yfc] not found: {sym}, trying next")
-                    break
-                else:
-                    log.warning(f"[yfc] info/{sym} failed: {exc}")
-                    break
-    return {}
+def _get_info(sym: str) -> dict | None:
+    info = _ticker(sym).info or {}
+    if info and len(info) > 5 and (
+        info.get("regularMarketPrice") or info.get("currentPrice") or
+        info.get("longName") or info.get("shortName")
+    ):
+        info["_resolved_symbol"] = sym
+        return info
+    return None
 
 
-def _fetch_history_sync(symbol: str, period: str, interval: str) -> pd.DataFrame:
-    global _backoff_until
-    for sym in _fallback_symbols(symbol):
-        for attempt in range(MAX_RETRIES + 1):
-            _throttle()
-            try:
-                hist = _ticker(sym).history(period=period, interval=interval)
-                if hist is not None and not hist.empty:
-                    return hist
-                log.warning(f"[yfc] empty history for {sym}")
-                break
-            except Exception as exc:
-                if _is_429(exc):
-                    delay = BASE_DELAY * (2 ** attempt) + random.uniform(1, 3)
-                    _backoff_until = time.monotonic() + delay
-                    log.warning(f"[yfc] 429 hist/{sym}, cooling {delay:.0f}s")
-                    time.sleep(delay)
-                elif _is_not_found(exc):
-                    log.warning(f"[yfc] not found hist: {sym}, trying next")
-                    break
-                else:
-                    log.warning(f"[yfc] history/{sym} failed: {exc}")
-                    break
-    return pd.DataFrame()
+def _get_history(sym: str, period: str, interval: str) -> pd.DataFrame | None:
+    hist = _ticker(sym).history(period=period, interval=interval)
+    if hist is not None and not hist.empty:
+        return hist
+    return None
 
 
-def _fetch_financials_sync(symbol: str) -> tuple[Any, Any]:
-    global _backoff_until
-    for sym in _fallback_symbols(symbol):
-        for attempt in range(MAX_RETRIES + 1):
-            _throttle()
-            try:
-                t = _ticker(sym)
-                ann = t.financials
-                qtr = t.quarterly_financials
-                if ann is not None and not ann.empty:
-                    return ann, qtr
-                break
-            except Exception as exc:
-                if _is_429(exc):
-                    delay = BASE_DELAY * (2 ** attempt) + random.uniform(1, 3)
-                    _backoff_until = time.monotonic() + delay
-                    time.sleep(delay)
-                else:
-                    log.warning(f"[yfc] financials/{sym} failed: {exc}")
-                    break
-    return None, None
+def _get_financials(sym: str) -> tuple[Any, Any] | None:
+    t = _ticker(sym)
+    ann = t.financials
+    qtr = t.quarterly_financials
+    if ann is not None and not ann.empty:
+        return ann, qtr
+    return None
 
 
-def _fetch_news_sync(symbol: str) -> list:
-    global _backoff_until
-    for sym in _fallback_symbols(symbol):
-        for attempt in range(MAX_RETRIES + 1):
-            _throttle()
-            try:
-                news = _ticker(sym).news or []
-                if news:
-                    return news
-                break
-            except Exception as exc:
-                if _is_429(exc):
-                    delay = BASE_DELAY * (2 ** attempt)
-                    _backoff_until = time.monotonic() + delay
-                    time.sleep(delay)
-                else:
-                    log.warning(f"[yfc] news/{sym} failed: {exc}")
-                    break
-    return []
+def _get_news(sym: str) -> list | None:
+    news = _ticker(sym).news or []
+    return news if news else None
 
 
-def _fetch_holdings_sync(symbol: str) -> dict:
-    global _backoff_until
-    for sym in _fallback_symbols(symbol):
-        for attempt in range(MAX_RETRIES + 1):
-            _throttle()
-            try:
-                t = _ticker(sym)
-                mh = t.major_holders
-                return {
-                    "major": mh,
-                    "inst":  t.institutional_holders,
-                    "mf":    t.mutualfund_holders,
-                }
-            except Exception as exc:
-                if _is_429(exc):
-                    delay = BASE_DELAY * (2 ** attempt)
-                    _backoff_until = time.monotonic() + delay
-                    time.sleep(delay)
-                else:
-                    log.warning(f"[yfc] holdings/{sym} failed: {exc}")
-                    break
-    return {"major": None, "inst": None, "mf": None}
+def _get_holdings(sym: str) -> dict:
+    t = _ticker(sym)
+    return {
+        "major": t.major_holders,
+        "inst":  t.institutional_holders,
+        "mf":    t.mutualfund_holders,
+    }
 
 
-# ── Semaphore — limit to 5 concurrent Yahoo calls ────────────────────────
+def _get_cashflow(sym: str) -> tuple | None:
+    t = _ticker(sym)
+    cf_ann  = t.cashflow
+    cf_qtr  = t.quarterly_cashflow
+    is_ann  = t.income_stmt
+    is_qtr  = t.quarterly_income_stmt
+    if cf_ann is not None and not cf_ann.empty:
+        return cf_ann, cf_qtr, is_ann, is_qtr
+    return None
+
+
+# ── Semaphore — cap concurrent Yahoo calls ────────────────────────────────
 _sem: asyncio.Semaphore | None = None
 
 def _get_sem() -> asyncio.Semaphore:
@@ -251,79 +180,74 @@ def _get_sem() -> asyncio.Semaphore:
     return _sem
 
 
-# ── Async wrappers ─────────────────────────────────────────────────────────
+async def _run_fetch(symbol: str, call, name: str):
+    """
+    Try fallback symbols with retries on 429.
 
-async def fetch_info(symbol: str) -> dict:
-    symbol = resolve_ticker(symbol)
-    async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
-            None, _fetch_info_sync, symbol
-        )
-
-
-async def fetch_history(symbol: str, period: str = "1y", interval: str = "1d") -> pd.DataFrame:
-    symbol = resolve_ticker(symbol)
-    async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
-            None, lambda: _fetch_history_sync(symbol, period, interval)
-        )
-
-
-async def fetch_financials(symbol: str) -> tuple[Any, Any]:
-    symbol = resolve_ticker(symbol)
-    async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
-            None, _fetch_financials_sync, symbol
-        )
-
-
-async def fetch_news(symbol: str) -> list:
-    symbol = resolve_ticker(symbol)
-    async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
-            None, _fetch_news_sync, symbol
-        )
-
-
-async def fetch_holdings(symbol: str) -> dict:
-    symbol = resolve_ticker(symbol)
-    async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
-            None, _fetch_holdings_sync, symbol
-        )
-
-
-def _fetch_cashflow_sync(symbol: str) -> tuple:
-    """Fetch cashflow + income statements via the same retry/throttle pattern."""
+    Throttle + network call happen in a worker thread, but the semaphore is
+    only held for the network call itself — 429 backoff sleeps asynchronously
+    WITHOUT holding a slot, so cooling requests never starve the other four.
+    """
     global _backoff_until
     for sym in _fallback_symbols(symbol):
         for attempt in range(MAX_RETRIES + 1):
-            _throttle()
+            await asyncio.to_thread(_throttle)
             try:
-                t = _ticker(sym)
-                cf_ann  = t.cashflow
-                cf_qtr  = t.quarterly_cashflow
-                is_ann  = t.income_stmt
-                is_qtr  = t.quarterly_income_stmt
-                if cf_ann is not None and not cf_ann.empty:
-                    return cf_ann, cf_qtr, is_ann, is_qtr
-                break
+                async with _get_sem():
+                    res = await asyncio.to_thread(call, sym)
+                if res is not None:
+                    return res
+                log.warning(f"[yfc] empty {name} for {sym}")
+                break   # stub/empty — try next fallback symbol
             except Exception as exc:
                 if _is_429(exc):
                     delay = BASE_DELAY * (2 ** attempt) + random.uniform(1, 3)
                     _backoff_until = time.monotonic() + delay
-                    log.warning(f"[yfc] 429 cashflow/{sym}, cooling {delay:.0f}s")
-                    time.sleep(delay)
-                else:
-                    log.warning(f"[yfc] cashflow/{sym} failed: {exc}")
+                    log.warning(f"[yfc] 429 {name}/{sym}, cooling {delay:.1f}s")
+                    await asyncio.sleep(delay)   # async: does NOT hold the semaphore
+                elif _is_not_found(exc):
+                    log.warning(f"[yfc] not found {name}: {sym}, trying next")
                     break
-    return None, None, None, None
+                else:
+                    log.warning(f"[yfc] {name}/{sym} failed: {exc}")
+                    break
+    return None
+
+
+# ── Async wrappers ─────────────────────────────────────────────────────────
+
+async def fetch_info(symbol: str) -> dict:
+    symbol = resolve_ticker(symbol)
+    return await _run_fetch(symbol, _get_info, "info") or {}
+
+
+async def fetch_history(symbol: str, period: str = "1y", interval: str = "1d") -> pd.DataFrame:
+    symbol = resolve_ticker(symbol)
+    res = await _run_fetch(
+        symbol, lambda sym: _get_history(sym, period, interval), f"history({period},{interval})"
+    )
+    return res if res is not None else pd.DataFrame()
+
+
+async def fetch_financials(symbol: str) -> tuple[Any, Any]:
+    symbol = resolve_ticker(symbol)
+    res = await _run_fetch(symbol, _get_financials, "financials")
+    return res if res is not None else (None, None)
+
+
+async def fetch_news(symbol: str) -> list:
+    symbol = resolve_ticker(symbol)
+    return await _run_fetch(symbol, _get_news, "news") or []
+
+
+async def fetch_holdings(symbol: str) -> dict:
+    symbol = resolve_ticker(symbol)
+    res = await _run_fetch(symbol, _get_holdings, "holdings")
+    return res if res is not None else {"major": None, "inst": None, "mf": None}
 
 
 async def fetch_cashflow_statements(symbol: str) -> tuple:
     """Returns (cf_annual, cf_quarterly, income_annual, income_quarterly)."""
     symbol = resolve_ticker(symbol)
-    async with _get_sem():
-        return await asyncio.get_event_loop().run_in_executor(
-            None, _fetch_cashflow_sync, symbol
-        )
+    res = await _run_fetch(symbol, _get_cashflow, "cashflow")
+    return res if res is not None else (None, None, None, None)

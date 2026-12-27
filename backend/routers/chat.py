@@ -7,6 +7,7 @@ import os
 import re
 import asyncio
 from datetime import datetime, timezone
+from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from slowapi import Limiter
 from slowapi.util import get_remote_address
@@ -40,17 +41,28 @@ def safe_float(val) -> float | None:
 
 def _safe_pct(val) -> float | None:
     try:
+        import math
         v = float(str(val).replace("%", "").strip())
+        if not math.isfinite(v):
+            return None
         v = v * 100 if v <= 1.0 else v
         return round(max(0.0, min(100.0, v)), 2)
     except Exception:
         return None
 
 
+_PLACEHOLDER_KEYS = {"sk-your-gemini-key-here", "sk-your-openai-key-here", ""}
+
+
+def _usable(key: str) -> bool:
+    """Any non-placeholder key counts (Gemini keys are AIza…, not sk-…)."""
+    return key.strip() not in _PLACEHOLDER_KEYS
+
+
 # ── Request / Response models ──────────────────────────────────────────────
 
 class ChatMessage(BaseModel):
-    role: str      # "user" | "assistant"
+    role: Literal["user", "assistant"]
     content: str
 
 
@@ -218,7 +230,8 @@ async def _gather_stock_context(ticker: str) -> dict:
         ]
         ctx["headlines"] = [h for h in ctx["headlines"] if h]
 
-    cache.set(cache_key, ctx, ttl=900)   # 15 min cache
+    if ctx:
+        cache.set(cache_key, ctx, ttl=900)   # 15 min cache — never cache a total miss
     return ctx
 
 
@@ -489,7 +502,7 @@ async def _call_ai(system_prompt: str, messages: list[ChatMessage], question: st
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
 
     # Try Gemini first
-    if gemini_key and gemini_key.startswith("sk-"):
+    if _usable(gemini_key):
         try:
             client = AsyncOpenAI(api_key=gemini_key, base_url=GEMINI_BASE_URL)
             resp = await asyncio.wait_for(
@@ -506,7 +519,7 @@ async def _call_ai(system_prompt: str, messages: list[ChatMessage], question: st
             print(f"[chat] Gemini error: {e}")
 
     # Try OpenAI
-    if openai_key and openai_key.startswith("sk-"):
+    if _usable(openai_key):
         try:
             client = AsyncOpenAI(api_key=openai_key)
             resp = await asyncio.wait_for(

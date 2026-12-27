@@ -22,3 +22,11 @@ def set(key: str, value: Any, ttl: int = 300) -> None:
 
 def clear() -> None:
     _store.clear()
+
+
+def clear_prefix(prefix: str) -> int:
+    """Drop only cached entries whose key starts with prefix; returns count."""
+    keys = [k for k in _store if k.startswith(prefix)]
+    for k in keys:
+        _store.pop(k, None)
+    return len(keys)

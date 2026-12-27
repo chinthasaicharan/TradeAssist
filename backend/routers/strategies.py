@@ -294,7 +294,10 @@ async def evaluate_strategy(strategy_id: str, body: EvalIn,
     if hist is None or hist.empty:
         raise HTTPException(404, f"No history available for {ticker}")
 
-    result = evaluate_conditions(conds, hist)
+    try:
+        result = evaluate_conditions(conds, hist)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     result["ticker"] = ticker
     cache.set(cache_key, result, ttl=300)
     return result

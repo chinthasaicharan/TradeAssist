@@ -1,4 +1,5 @@
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { sendChatMessage, getStrategies } from '../api'
 import type { ChatMessage } from '../types'
 
@@ -61,20 +62,21 @@ export function ChatWidget({ ticker }: Props) {
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [strategies, setStrategies] = useState<string>('')
   const bottomRef = useRef<HTMLDivElement>(null)
   const inputRef  = useRef<HTMLInputElement>(null)
 
-  // Load user strategies once on mount
-  useEffect(() => {
-    getStrategies().then(list => {
-      if (list.length === 0) return
-      const summary = list.map(s =>
-        `Strategy "${s.name}": ${s.description || 'No description'}`
-      ).join('\n')
-      setStrategies(summary)
-    }).catch(() => {})
-  }, [])
+  // User strategies via the shared query cache — updates after create/fork/delete or account switch
+  const { data: strategyList } = useQuery({
+    queryKey: ['strategies'],
+    queryFn: getStrategies,
+    staleTime: 30_000,
+  })
+  const strategies = useMemo(() => {
+    const list = strategyList ?? []
+    return list.map(s =>
+      `Strategy "${s.name}": ${s.description || 'No description'}`
+    ).join('\n')
+  }, [strategyList])
 
   // Reset conversation when ticker changes
   useEffect(() => {
@@ -118,7 +120,7 @@ export function ChatWidget({ ticker }: Props) {
       setLoading(false)
       setTimeout(() => inputRef.current?.focus(), 50)
     }
-  }, [messages, loading, ticker])
+  }, [messages, loading, ticker, strategies])
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()

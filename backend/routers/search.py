@@ -1140,7 +1140,7 @@ async def search_tickers(q: str = Query(..., min_length=1, max_length=60)):
     # Split into words, remove noise — also split on camelCase / run-together words
     # e.g. "Shaktipumps" → "SHAKTI PUMPS", "JyothiLabs" → "JYOTHI LABS"
     # Strategy: insert space before uppercase letters that follow lowercase, then split
-    spaced = re.sub(r'([a-z])([A-Z])', r'\1 \2', q.strip())   # camelCase
+    spaced = re.sub(r'([a-z])([A-Z])', r'\1 \2', q_stripped)   # camelCase
     spaced = re.sub(r'([A-Z]{2,})([A-Z][a-z])', r'\1 \2', spaced)  # e.g. GNFCLtd → GNFC Ltd
     q_expanded = spaced.strip().upper()
 
@@ -1207,23 +1207,31 @@ async def search_tickers(q: str = Query(..., min_length=1, max_length=60)):
         for _, (t, n, e) in scored[:12]
     ]
 
-    # Last resort: yfinance direct lookup for unlisted tickers
+    # Last resort: yfinance direct lookup for unlisted tickers.
+    # Run off the event loop — yfinance's .info is synchronous blocking I/O.
     if not results:
         import yfinance as yf
         base = q_words[0] if q_words else q_stripped
-        candidates = [f"{base}.NS", f"{base}.BO", q_clean]
-        for candidate in candidates:
-            try:
-                info = yf.Ticker(candidate).info
-                if info and info.get("longName") and info.get("quoteType") == "EQUITY":
-                    results = [SearchSuggestion(
-                        ticker=candidate,
-                        name=info.get("longName", candidate),
-                        exchange=info.get("exchange", "NSE"),
-                    )]
-                    break
-            except Exception:
-                continue
+        candidates = [base] if "." in base else [f"{base}.NS", f"{base}.BO"]
+
+        def _lookup() -> list[SearchSuggestion]:
+            for candidate in candidates:
+                try:
+                    info = yf.Ticker(candidate).info
+                    if info and info.get("longName") and info.get("quoteType") == "EQUITY":
+                        return [SearchSuggestion(
+                            ticker=candidate,
+                            name=info.get("longName", candidate),
+                            exchange=info.get("exchange", "NSE"),
+                        )]
+                except Exception:
+                    continue
+            return []
+
+        try:
+            results = await asyncio.to_thread(_lookup)
+        except Exception:
+            results = []
 
     cache.set(cache_key, results, ttl=3600)
     return results

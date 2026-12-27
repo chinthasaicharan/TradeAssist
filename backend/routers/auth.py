@@ -1,7 +1,9 @@
 """
-/api/auth  — register, login, me
+/api/auth  — register, login, logout, me
 JWT-based auth, 3-day expiry, bcrypt passwords. Users live in hosted
 Postgres (Neon) via db_postgres; 503 when DATABASE_URL is not configured.
+The JWT is delivered only as an httpOnly cookie (Authorization: Bearer is
+still accepted for non-browser API clients); responses never include it.
 
 NOTE: no `from __future__ import annotations` here — string annotations
 break FastAPI's type resolution when slowapi's limiter decorator wraps the
@@ -13,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
 
 import bcrypt
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import JWTError, jwt
 from psycopg.errors import UniqueViolation
@@ -23,12 +25,23 @@ from db_postgres import get_pg, init_postgres, postgres_enabled
 from ratelimit import limiter
 
 router = APIRouter()
-bearer    = HTTPBearer(auto_error=True)    # for required-auth endpoints
-bearer_opt = HTTPBearer(auto_error=False)  # for optional-auth endpoints
+bearer_opt = HTTPBearer(auto_error=False)  # optional — cookie or Authorization header
+
+AUTH_COOKIE = "ta_session"                 # httpOnly session cookie (preferred)
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-SECRET_KEY  = os.getenv("JWT_SECRET", "change-me-in-production-use-a-long-random-string")
+SECRET_KEY  = os.getenv("JWT_SECRET", "").strip()
+if not SECRET_KEY:
+    # Never sign tokens with a hardcoded, publicly-known fallback secret.
+    # Generate an ephemeral key instead: sessions simply won't survive restarts.
+    import logging as _logging
+    import secrets as _secrets
+    SECRET_KEY = _secrets.token_urlsafe(48)
+    _logging.getLogger(__name__).warning(
+        "JWT_SECRET is not set — using an ephemeral random secret; "
+        "existing tokens will be invalidated on every restart."
+    )
 ALGORITHM   = "HS256"
 TOKEN_DAYS  = 3
 
@@ -74,11 +87,9 @@ class UserOut(BaseModel):
     created_at: str
 
 
-class TokenOut(BaseModel):
-    access_token: str
-    token_type:   str = "bearer"
-    expires_in:   int  # seconds
-    user:         UserOut
+class SessionOut(BaseModel):
+    expires_in: int  # seconds
+    user:       UserOut
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -104,16 +115,62 @@ def _decode_token(token: str) -> str:
     """Returns user_id or raises HTTPException 401."""
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: str = payload.get("sub")
-        if not user_id:
-            raise ValueError
-        return user_id
     except JWTError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token invalid or expired",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    user_id = payload.get("sub")
+    if not user_id or not isinstance(user_id, str):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token missing subject",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user_id
+
+
+def _is_https(request: Request) -> bool:
+    """True for direct HTTPS or behind a TLS-terminating proxy (Render etc.)."""
+    if request.url.scheme == "https":
+        return True
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def _set_auth_cookie(response: Response, request: Request, token: str) -> None:
+    """httpOnly session cookie — JS/XSS can no longer read the JWT."""
+    https = _is_https(request)
+    response.set_cookie(
+        key=AUTH_COOKIE,
+        value=token,
+        max_age=TOKEN_DAYS * 86400,
+        httponly=True,
+        secure=https,
+        # Cross-site (Vercel frontend → Render API) needs SameSite=None; Secure.
+        # Plain-HTTP local dev uses Lax (None without Secure is rejected).
+        samesite="none" if https else "lax",
+        path="/",
+    )
+
+
+def _clean_auth_cookie(response: Response, request: Request) -> None:
+    https = _is_https(request)
+    response.delete_cookie(
+        key=AUTH_COOKIE,
+        path="/",
+        secure=https,
+        httponly=True,
+        samesite="none" if https else "lax",
+    )
+
+
+def _token_from(request: Request, creds: Optional[HTTPAuthorizationCredentials]) -> Optional[str]:
+    """Cookie first, then Authorization: Bearer (kept for API clients)."""
+    if creds is not None and creds.credentials:
+        return creds.credentials
+    return request.cookies.get(AUTH_COOKIE)
 
 
 def _require_pg() -> None:
@@ -134,10 +191,18 @@ def _user_out(row) -> UserOut:
 # ── Dependencies — use in any route ──────────────────────────────────────────
 
 def get_current_user(
-    creds: Annotated[HTTPAuthorizationCredentials, Depends(bearer)]
+    request: Request,
+    creds: Annotated[Optional[HTTPAuthorizationCredentials], Depends(bearer_opt)],
 ) -> dict:
     """FastAPI dependency. Returns user row dict or raises 401."""
-    user_id = _decode_token(creds.credentials)
+    token = _token_from(request, creds)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    user_id = _decode_token(token)
     _require_pg()
     with get_pg() as conn:
         row = conn.execute(
@@ -149,16 +214,19 @@ def get_current_user(
 
 
 def get_optional_user(
+    request: Request,
     creds: Annotated[Optional[HTTPAuthorizationCredentials], Depends(bearer_opt)],
 ) -> Optional[dict]:
     """
-    User row dict when a valid Bearer token is present, else None.
-    Never raises 401 — for endpoints that serve both anon and logged-in users.
+    User row dict when a valid session cookie or Bearer token is present,
+    else None. Never raises 401 — for endpoints that serve both anon and
+    logged-in users.
     """
-    if creds is None:
+    token = _token_from(request, creds)
+    if not token:
         return None
     try:
-        user_id = _decode_token(creds.credentials)
+        user_id = _decode_token(token)
     except HTTPException:
         return None
     if not postgres_enabled():
@@ -174,9 +242,9 @@ def get_optional_user(
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
-@router.post("/api/auth/register", response_model=TokenOut, status_code=201)
+@router.post("/api/auth/register", response_model=SessionOut, status_code=201)
 @limiter.limit("10/minute")
-def register(request: Request, body: RegisterIn):
+def register(request: Request, response: Response, body: RegisterIn):
     _require_pg()
     now     = datetime.now(timezone.utc).isoformat()
     user_id = str(uuid.uuid4())
@@ -200,12 +268,13 @@ def register(request: Request, body: RegisterIn):
         raise HTTPException(status_code=409, detail="Email or username already taken")
 
     token = _create_token(user_id)
-    return TokenOut(access_token=token, expires_in=TOKEN_DAYS * 86400, user=_user_out(row))
+    _set_auth_cookie(response, request, token)
+    return SessionOut(expires_in=TOKEN_DAYS * 86400, user=_user_out(row))
 
 
-@router.post("/api/auth/login", response_model=TokenOut)
+@router.post("/api/auth/login", response_model=SessionOut)
 @limiter.limit("10/minute")
-def login(request: Request, body: LoginIn):
+def login(request: Request, response: Response, body: LoginIn):
     _require_pg()
     with get_pg() as conn:
         row = conn.execute(
@@ -217,7 +286,14 @@ def login(request: Request, body: LoginIn):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     token = _create_token(row["id"])
-    return TokenOut(access_token=token, expires_in=TOKEN_DAYS * 86400, user=_user_out(row))
+    _set_auth_cookie(response, request, token)
+    return SessionOut(expires_in=TOKEN_DAYS * 86400, user=_user_out(row))
+
+
+@router.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    _clean_auth_cookie(response, request)
+    return {"ok": True}
 
 
 @router.get("/api/auth/me", response_model=UserOut)
